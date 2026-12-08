@@ -21,6 +21,9 @@ error means the container is still starting: retry shortly.
   user must open a new session (or run `/mcp` and reconnect in Claude Code).
 - Claude Code needs `MCP_TIMEOUT=150000` for a cold start; the installer sets it
   in `.claude/settings.json`.
+- `require is not defined in ES module scope` from the runner means
+  `.agents/package.json` (`"type": "commonjs"`) is missing, so a host
+  `"type": "module"` applies to it; run `wiki-kit update . --force`.
 
 ## Meanwhile
 

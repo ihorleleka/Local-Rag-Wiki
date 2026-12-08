@@ -215,6 +215,11 @@ function assertDeliveredSurface(targetRoot, agentsDir) {
   assert(fs.existsSync(dshMcpClientPath), "agent-scoped DSH MCP client missing from .dsh");
   assert(!fs.existsSync(path.join(targetRoot, ".dsh-mcp-client.js")), "DSH MCP client leaked into repository root");
   assert(readJson(dshModulePath).type === "module", ".dsh MCP client is not in an ESM package scope");
+  // The runner, contract and manifest are CommonJS; host repos often declare "type": "module".
+  assert(
+    readJson(path.join(targetRoot, agentsDir, "package.json")).type === "commonjs",
+    "delivered agent runner is not in a CommonJS package scope"
+  );
   const dshServer = YAML.parse(fs.readFileSync(dshMcpPath, "utf8")).servers?.["wiki-manager"];
   assert(dshServer?.command === "node", "DSH wiki-manager command is incorrect");
   assert(dshServer?.args?.[0] === `${agentsDir}/run-wiki-manager.mcp.js`, "DSH runner path is incorrect");

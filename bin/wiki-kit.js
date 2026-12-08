@@ -914,6 +914,14 @@ function compareRootAssets(targetRoot, agentsDir) {
   return result;
 }
 
+function readAgentsModuleType(agentsRoot) {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(agentsRoot, "package.json"), "utf8")).type;
+  } catch {
+    return undefined;
+  }
+}
+
 function portablePath(value) {
   return String(value || "").replace(/\\/g, "/");
 }
@@ -1326,6 +1334,12 @@ async function runDoctor(options) {
 
   addCheck(markerState.exists && Boolean(markerState.marker), "install marker is present and readable", "", "run wiki-kit update . --force");
   addCheck(fs.existsSync(path.join(agentsRoot, "run-wiki-manager.mcp.js")), "MCP runner is present");
+  addCheck(
+    readAgentsModuleType(agentsRoot) === "commonjs",
+    "MCP runner is in a CommonJS package scope",
+    "",
+    "run wiki-kit update . --force"
+  );
   addCheck(fs.existsSync(path.join(agentsRoot, "skills", "wiki", "SKILL.md")), "managed wiki skill is present");
   addCheck(fs.existsSync(path.join(targetRoot, "wiki")), "wiki directory is present");
   addCheck(rootAssets.missing.length === 0, "root assets are present", rootAssets.missing.join(", "));
