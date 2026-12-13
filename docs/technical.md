@@ -163,5 +163,5 @@ npm run verify:runner         # needs Docker; exercises container lifecycle
 
 CI runs the Python suite on 3.11 and 3.14. The installer and service share one
 Git tag (`X.Y.Z` or `vX.Y.Z`); see
-[tag-version-verify.yml](../.github/workflows/tag-version-verify.yml) and
-[docker-release.yml](../.github/workflows/docker-release.yml).
+[docker-release.yml](../.github/workflows/docker-release.yml) and
+[npm-publish.yml](../.github/workflows/npm-publish.yml).
