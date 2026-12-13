@@ -1,167 +1,81 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import { parseDocument } from 'yaml'
 
-export const MCP_CONFIG_CANDIDATES = Object.freeze([
-  path.join('.dsh', 'mcp.servers.yml'),
-  path.join('dsh', 'mcp.servers.yml'),
-])
+/** Claude-format project MCP file; the one definition every client shares. */
+export const MCP_CONFIG_FILE = '.mcp.json'
+export const WIKI_SERVER_NAME = 'wiki-manager'
 
-const SERVER_NAME_PATTERN = /^[A-Za-z0-9_-]{1,32}$/
-const SERVER_FIELDS = new Set([
-  'transport',
-  'command',
-  'args',
-  'env',
-  'cwd',
-  'toolCallTimeoutMs',
-  'failOnStartupError',
-  'reconnect',
-])
-const RECONNECT_FIELDS = new Set(['enabled', 'initialDelayMs', 'maxDelayMs', 'maxAttempts'])
+const PACKAGE_SPEC = /^@ihorleleka\/wiki-kit(?:@[A-Za-z0-9._+-]+)?$/
+const SERVER_FIELDS = new Set(['type', 'command', 'args', 'env', 'cwd'])
 
 function isRecord(value) {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-function assertRecord(value, label) {
-  if (!isRecord(value)) throw new Error(`${label} must be a mapping`)
-  return value
-}
-
-function assertKnownFields(value, allowed, label) {
-  for (const field of Object.keys(value)) {
-    if (!allowed.has(field)) throw new Error(`${label}.${field} is not supported`)
-  }
-}
-
-function assertPositiveNumber(value, label, integer = false) {
-  if (!Number.isFinite(value) || value <= 0 || (integer && !Number.isInteger(value))) {
-    throw new Error(`${label} must be a positive ${integer ? 'integer' : 'number'}`)
-  }
-  return value
-}
-
-function inside(parent, child) {
-  const relative = path.relative(parent, child)
-  return relative === '' || (!relative.startsWith(`..${path.sep}`) && relative !== '..' && !path.isAbsolute(relative))
-}
-
-function parseYaml(file) {
-  const document = parseDocument(fs.readFileSync(file, 'utf8'), {
-    prettyErrors: true,
-    strict: true,
-    uniqueKeys: true,
-  })
-  if (document.errors.length > 0) {
-    throw new Error(document.errors.map(error => error.message).join('; '))
-  }
-  return document.toJS({ maxAliasCount: 0 })
-}
-
-function findConfig(workspace) {
-  const matches = MCP_CONFIG_CANDIDATES
-    .map(relative => ({ relative, file: path.join(workspace, relative) }))
-    .filter(candidate => fs.existsSync(candidate.file))
-  if (matches.length === 0) return undefined
-  return {
-    ...matches[0],
-    ignoredLegacy: matches.length > 1 ? matches.slice(1).map(match => match.file) : [],
-  }
-}
-
-function normalizeReconnect(value, label) {
-  if (value === undefined) return { enabled: true, initialDelayMs: 5000, maxAttempts: 5 }
-  const reconnect = assertRecord(value, label)
-  assertKnownFields(reconnect, RECONNECT_FIELDS, label)
-  const normalized = {}
-  if (reconnect.enabled !== undefined) {
-    if (typeof reconnect.enabled !== 'boolean') throw new Error(`${label}.enabled must be a boolean`)
-    normalized.enabled = reconnect.enabled
-  }
-  if (reconnect.initialDelayMs !== undefined) normalized.initialDelayMs = assertPositiveNumber(reconnect.initialDelayMs, `${label}.initialDelayMs`)
-  if (reconnect.maxDelayMs !== undefined) normalized.maxDelayMs = assertPositiveNumber(reconnect.maxDelayMs, `${label}.maxDelayMs`)
-  if (reconnect.maxAttempts !== undefined) normalized.maxAttempts = assertPositiveNumber(reconnect.maxAttempts, `${label}.maxAttempts`, true)
-  return normalized
-}
-
 function normalizeEnv(value, label) {
   if (value === undefined) return {}
-  const env = assertRecord(value, label)
+  if (!isRecord(value)) throw new Error(`${label} must be an object`)
   const normalized = {}
-  for (const [key, entry] of Object.entries(env)) {
+  for (const [key, entry] of Object.entries(value)) {
     if (!key || typeof entry !== 'string') throw new Error(`${label}.${key || '<empty>'} must be a string`)
     normalized[key] = entry
   }
   return normalized
 }
 
-function normalizeWikiServer(workspace, serverName, value) {
-  if (!SERVER_NAME_PATTERN.test(serverName)) throw new Error(`servers.${serverName} is not a valid MCP server name`)
-  const label = `servers.${serverName}`
-  const server = assertRecord(value, label)
-  assertKnownFields(server, SERVER_FIELDS, label)
-  if (server.transport !== 'stdio') throw new Error(`${label}.transport must be stdio for the managed wiki server`)
-  if (server.command !== 'node' && server.command !== 'node.exe') {
-    throw new Error(`${label}.command must be node (DSH Desktop process.execPath is Electron, not Node)`)
+function normalizeWikiServer(workspace, value) {
+  const label = `${MCP_CONFIG_FILE} mcpServers.${WIKI_SERVER_NAME}`
+  if (!isRecord(value)) throw new Error(`${label} must be an object`)
+  for (const field of Object.keys(value)) {
+    if (!SERVER_FIELDS.has(field)) throw new Error(`${label}.${field} is not supported`)
   }
-  if (!Array.isArray(server.args) || server.args.length !== 1 || typeof server.args[0] !== 'string' || !server.args[0]) {
-    throw new Error(`${label}.args must contain exactly one managed runner path`)
+  if (value.type !== undefined && value.type !== 'stdio') throw new Error(`${label}.type must be stdio`)
+  // npx is resolved through DSH's subprocess service. process.execPath is
+  // Electron in DSH Desktop, so a node command would not work here anyway.
+  if (!['npx', 'npx.cmd'].includes(value.command)) {
+    throw new Error(`${label}.command must be npx launching @ihorleleka/wiki-kit`)
   }
-
+  const args = value.args
+  if (!Array.isArray(args) || args.length !== 3 || args[0] !== '-y' || !PACKAGE_SPEC.test(args[1]) || args[2] !== 'mcp') {
+    throw new Error(`${label}.args must be ["-y", "@ihorleleka/wiki-kit@<version>", "mcp"]`)
+  }
   const workspaceReal = fs.realpathSync(workspace)
-  const runner = path.resolve(workspace, server.args[0])
-  if (!inside(workspace, runner) || !fs.existsSync(runner)) {
-    throw new Error(`${label}.args[0] must resolve to an existing runner inside the workspace`)
-  }
-  const runnerReal = fs.realpathSync(runner)
-  if (!inside(workspaceReal, runnerReal) || path.basename(runnerReal) !== 'run-wiki-manager.mcp.js') {
-    throw new Error(`${label}.args[0] must reference the managed run-wiki-manager.mcp.js`)
-  }
-  const marker = path.join(path.dirname(runnerReal), '.wiki-kit-install.json')
-  if (!fs.existsSync(marker)) throw new Error(`${label}.args[0] is not beside a wiki-kit install marker`)
-
-  if (server.cwd !== undefined && path.resolve(workspace, server.cwd) !== workspace) {
+  if (value.cwd !== undefined && fs.realpathSync(path.resolve(workspace, value.cwd)) !== workspaceReal) {
     throw new Error(`${label}.cwd must resolve to the workspace root`)
   }
-  if (server.failOnStartupError !== undefined && typeof server.failOnStartupError !== 'boolean') {
-    throw new Error(`${label}.failOnStartupError must be a boolean`)
-  }
-
   return {
-    serverName,
+    serverName: WIKI_SERVER_NAME,
     transport: 'stdio',
-    command: server.command,
-    args: [runnerReal],
-    env: normalizeEnv(server.env, `${label}.env`),
+    command: value.command,
+    args: [...args],
+    env: normalizeEnv(value.env, `${label}.env`),
     cwd: workspaceReal,
-    toolCallTimeoutMs: server.toolCallTimeoutMs === undefined
-      ? 120000
-      : assertPositiveNumber(server.toolCallTimeoutMs, `${label}.toolCallTimeoutMs`),
-    failOnStartupError: server.failOnStartupError ?? true,
-    reconnect: normalizeReconnect(server.reconnect, `${label}.reconnect`),
+    toolCallTimeoutMs: 120000,
+    // Keep the agent usable while Docker Desktop starts; the scoped bridge
+    // retries and registers the wiki tools when the daemon becomes reachable.
+    failOnStartupError: false,
+    reconnect: { enabled: true, initialDelayMs: 5000, maxAttempts: 5 },
   }
 }
 
-/** Read and validate the managed wiki MCP entry for one active DSH workspace. */
+/** Read and validate the wiki-manager entry of one active DSH workspace. */
 export function loadWorkspaceWikiMcp(workspaceInput) {
   if (typeof workspaceInput !== 'string' || workspaceInput.trim() === '') return undefined
   const workspace = path.resolve(workspaceInput)
   let stat
   try { stat = fs.statSync(workspace) } catch { return undefined }
   if (!stat.isDirectory()) return undefined
-  const found = findConfig(workspace)
-  if (!found) return undefined
-  const root = assertRecord(parseYaml(found.file), found.relative)
-  const servers = assertRecord(root.servers, `${found.relative}.servers`)
-  if (!Object.hasOwn(servers, 'wiki-manager')) return {
-    configPath: found.file,
-    ignoredLegacy: found.ignoredLegacy,
-    server: undefined,
+  const file = path.join(workspace, MCP_CONFIG_FILE)
+  if (!fs.existsSync(file)) return undefined
+  let root
+  try {
+    root = JSON.parse(fs.readFileSync(file, 'utf8'))
+  } catch (error) {
+    throw new Error(`${MCP_CONFIG_FILE} is not valid JSON: ${error.message}`)
   }
-  return {
-    configPath: found.file,
-    ignoredLegacy: found.ignoredLegacy,
-    server: normalizeWikiServer(workspace, 'wiki-manager', servers['wiki-manager']),
+  const servers = isRecord(root) ? root.mcpServers : undefined
+  if (!isRecord(servers) || !Object.hasOwn(servers, WIKI_SERVER_NAME)) {
+    return { configPath: file, server: undefined }
   }
+  return { configPath: file, server: normalizeWikiServer(workspace, servers[WIKI_SERVER_NAME]) }
 }

@@ -8,13 +8,13 @@ const { pathToFileURL } = require('node:url')
 const ROOT = path.resolve(__dirname, '..')
 const SCRATCH = path.join(ROOT, '.artifacts', 'verify-dsh-mcp')
 const LOADER = path.join(ROOT, 'packages', 'dsh-local-rag-wiki', 'workspace-mcp.mjs')
-const CLIENT = path.join(ROOT, 'templates', 'root', '.dsh', '.dsh-mcp-client.js')
-const DSH_COMPATIBILITY_RANGE = '>=0.2.1-rc.5 <0.3.0-0'
+const DSH_COMPATIBILITY_RANGE = '>=0.3.0-rc.1 <0.4.0-0'
 const DSH_RUNTIME_PEERS = [
   '@deepseek-ai/dsh',
   '@deepseek-ai/dsh-attachment',
   '@deepseek-ai/dsh-llm',
   '@deepseek-ai/dsh-subprocess',
+  '@deepseek-ai/dsh-mcp-client',
   '@deepseek-ai/dsh-timeout',
   '@deepseek-ai/dsh-tools',
 ]
@@ -24,14 +24,6 @@ function reset() {
   fs.mkdirSync(SCRATCH, { recursive: true })
 }
 
-function installRunner(workspace, agentsDir = '.agents') {
-  const root = path.join(workspace, agentsDir)
-  fs.mkdirSync(root, { recursive: true })
-  fs.writeFileSync(path.join(root, '.wiki-kit-install.json'), '{}\n')
-  fs.writeFileSync(path.join(root, 'run-wiki-manager.mcp.js'), '// test runner\n')
-  return `${agentsDir}/run-wiki-manager.mcp.js`
-}
-
 function writeConfig(workspace, relative, content) {
   const file = path.join(workspace, relative)
   fs.mkdirSync(path.dirname(file), { recursive: true })
@@ -39,8 +31,27 @@ function writeConfig(workspace, relative, content) {
   return file
 }
 
-function yaml(runner, additions = '') {
-  return `servers:\n  wiki-manager:\n    transport: stdio\n    command: node\n    args: ["${runner}"]\n${additions}`
+const WIKI_ARGS = ['-y', '@ihorleleka/wiki-kit@0.5.0', 'mcp']
+
+function mcpJson(entry, extraServers = {}) {
+  return JSON.stringify({ mcpServers: { ...extraServers, ...(entry === undefined ? {} : { 'wiki-manager': entry }) } })
+}
+
+function npxEntry(extra = {}) {
+  return { command: 'npx', args: WIKI_ARGS, ...extra }
+}
+
+// Stand-in for npx: launch the fake runner whatever package spec is requested,
+// so the lifecycle test mounts the same command a real .mcp.json carries.
+function installNpxShim(dir, runner) {
+  fs.mkdirSync(dir, { recursive: true })
+  if (process.platform === 'win32') {
+    fs.writeFileSync(path.join(dir, 'npx.cmd'), `@echo off\r\n"${process.execPath}" "${runner}"\r\n`)
+  } else {
+    const file = path.join(dir, 'npx')
+    fs.writeFileSync(file, `#!/bin/sh\nexec "${process.execPath}" "${runner}"\n`)
+    fs.chmodSync(file, 0o755)
+  }
 }
 
 function expectError(operation, pattern) {
@@ -58,48 +69,21 @@ function assertDshRuntimeCompatibility() {
   }
 }
 
-async function assertWorkspaceUpgrade() {
-  const { compareVersions, upgradeCommand, upgradeWorkspaceIfNeeded } = await import(
-    pathToFileURL(path.join(ROOT, 'packages', 'dsh-local-rag-wiki', 'workspace-upgrade.mjs')).href,
-  )
-  const pluginVersion = require(path.join(ROOT, 'package.json')).version
-  const releaseVersion = pluginVersion.replace(/[-+].*$/, '')
-  const olderWorkspaceVersion = `${releaseVersion}-workspace`
-  assert(compareVersions(releaseVersion, olderWorkspaceVersion) > 0)
-  assert.equal(compareVersions(releaseVersion, releaseVersion), 0)
-  assert(compareVersions(olderWorkspaceVersion, releaseVersion) < 0)
-  assert.equal(compareVersions('not-a-version', releaseVersion), undefined)
-  const cmdFlags = ['/d', '/s', '/c']
-  assert.deepEqual(upgradeCommand('/repo/.agents', 'win32').args.slice(0, cmdFlags.length), cmdFlags)
-  assert.deepEqual(upgradeCommand('/repo/.agents', 'linux'), { command: 'sh', args: [path.join('/repo/.agents', 'update-wiki-kit.sh')] })
-
-  const agentsRoot = path.join(SCRATCH, 'upgrade', '.agents')
-  fs.mkdirSync(agentsRoot, { recursive: true })
-  const writeMarker = version => fs.writeFileSync(path.join(agentsRoot, '.wiki-kit-install.json'), `${JSON.stringify({ version })}\n`)
-  writeMarker(olderWorkspaceVersion)
-  const commands = []
-  const execute = async (command, args, cwd) => {
-    commands.push({ command, args, cwd })
-    writeMarker(releaseVersion)
-  }
-  const result = await upgradeWorkspaceIfNeeded(agentsRoot, { pluginVersion: releaseVersion, platform: 'linux', execute })
-  assert.equal(result.upgraded, true)
-  assert.deepEqual(commands, [{ command: 'sh', args: [path.join(agentsRoot, 'update-wiki-kit.sh')], cwd: path.dirname(agentsRoot) }])
-  assert.equal((await upgradeWorkspaceIfNeeded(agentsRoot, { pluginVersion: releaseVersion, execute })).upgraded, false)
-  assert.equal(commands.length, 1, 'the refreshed marker must prevent a second upgrade')
-}
-
 async function assertScopedBridge() {
   const [{ Context }, { default: toolsPlugin }, { default: systemPromptPlugin }, { createScope }, mcpClient] = await Promise.all([
     import('@deepseek-ai/cordis'),
     import('@deepseek-ai/dsh-tools'),
     import('@deepseek-ai/dsh-system-prompt'),
     import('@deepseek-ai/dsh-scope'),
-    import(pathToFileURL(CLIENT).href),
+    import('@deepseek-ai/dsh-mcp-client'),
   ])
   const ctx = new Context()
+  // DSH 0.3 system prompt registers projections; a no-op stub avoids mounting session persistence.
+  ctx.provide('sessionProjections')
+  ctx.set('sessionProjections', { register: () => () => {} })
   await ctx.plugin(systemPromptPlugin).await()
-  await ctx.plugin(toolsPlugin, { mode: 'native' }).await()
+  await ctx.plugin(toolsPlugin).await()
+  await ctx.plugin(await import('@deepseek-ai/dsh-tool-registry-native')).await()
   const tools = ctx.get('tools')
   assert(tools, 'DSH tools service did not activate')
 
@@ -121,38 +105,25 @@ async function assertScopedBridge() {
     const handleB = scopeB.ctx.plugin(mcpClient, config)
     await Promise.all([handleA.await(), handleB.await()])
     const publicName = 'mcp__wiki-manager__wiki_ping'
-    assert.deepEqual(tools.schemas(agentA).map(tool => tool.name), [publicName])
-    assert.deepEqual(tools.schemas(agentB).map(tool => tool.name), [publicName])
-    const result = await tools.execute({
-      callId: 'verify-dsh-mcp-1',
-      name: publicName,
-      arguments: { message: 'ok' },
+    assert.deepEqual(tools.getAll(agentA).map(tool => tool.name), [publicName])
+    assert.deepEqual(tools.getAll(agentB).map(tool => tool.name), [publicName])
+    const batch = await tools.execute({
+      calls: [{ type: 'tool-call', id: 'verify-dsh-mcp-1', name: publicName, arguments: JSON.stringify({ message: 'ok' }) }],
       signal: new AbortController().signal,
       agent: agentA,
     })
+    const result = batch.results[0].result
     assert.equal(result.isError, false)
     assert.deepEqual(result.content, [{ type: 'text', text: 'pong:ok' }])
 
     await scopeA.dispose()
-    assert.deepEqual(tools.schemas(agentA).map(tool => tool.name), [])
-    assert.deepEqual(tools.schemas(agentB).map(tool => tool.name), [publicName])
+    assert.deepEqual(tools.getAll(agentA).map(tool => tool.name), [])
+    assert.deepEqual(tools.getAll(agentB).map(tool => tool.name), [publicName])
   } finally {
     await scopeA.dispose()
     await scopeB.dispose()
   }
-  assert.deepEqual(tools.schemas(agentB).map(tool => tool.name), [])
-}
-
-async function assertDockerUnavailableStatusMessage() {
-  const mcpClient = await import(pathToFileURL(CLIENT).href)
-  const runnerError = new Error(
-    "Docker Desktop's Linux engine is unavailable. Docker detail: docker exited with 1: failed to connect to the docker API at npipe:////./pipe/dockerDesktopLinuxEngine"
-  )
-  assert.equal(
-    mcpClient.connectionErrorMessage(runnerError),
-    'Docker engine is not available. Start Docker Desktop or wait for it to finish starting; wiki-manager will retry automatically.',
-  )
-  assert.equal(mcpClient.connectionErrorMessage(new Error('ordinary connection failure')), 'ordinary connection failure')
+  assert.deepEqual(tools.getAll(agentB).map(tool => tool.name), [])
 }
 
 async function assertBoundedExplicitRecall() {
@@ -294,40 +265,60 @@ async function assertBoundedExplicitRecall() {
   }
 }
 
+// DSH 0.3 constructs real sessions through the persistence stack. This stand-in
+// implements only the Session surface the plugin touches: append with surface
+// append/replace, snapshotEvents, surface.nodes, and deriveMessages.
+function createMemorySession(id, cwd) {
+  const events = []
+  let nodes = []
+  const project = event => {
+    if (event.type === 'user/message') return event.data
+    if (event.type === 'developer/message') return event.data.message.content.length ? event.data.message : null
+    return null
+  }
+  return {
+    id,
+    header: { version: 4, id, createdAt: Date.now(), isSeeded: false, cwd },
+    get surface() { return { nodes } },
+    snapshotEvents: () => [...events],
+    append(type, data, intent) {
+      const event = { seq: events.length, type, data }
+      events.push(event)
+      const op = intent?.surfaceOp
+      if (op === 'append') nodes = [...nodes, event.seq]
+      else if (op?.op === 'replace') nodes = [...nodes.filter(seq => seq < op.startSeq || seq > op.endSeq), event.seq]
+      return event
+    },
+    deriveMessages: () => nodes.map(seq => project(events[seq])).filter(Boolean),
+  }
+}
+
 async function assertLifecycleIntegration() {
-  const [{ Context }, { default: toolsPlugin }, { default: systemPromptPlugin }, { createScope }, { Session }, { createUserMessage }, lifecycle, recall] = await Promise.all([
+  const [{ Context }, { default: toolsPlugin }, { default: systemPromptPlugin }, { createScope }, { createUserMessage }, lifecycle, recall] = await Promise.all([
     import('@deepseek-ai/cordis'),
     import('@deepseek-ai/dsh-tools'),
     import('@deepseek-ai/dsh-system-prompt'),
     import('@deepseek-ai/dsh-scope'),
-    import('@deepseek-ai/dsh-session'),
     import('@deepseek-ai/dsh-llm'),
     import(pathToFileURL(path.join(ROOT, 'packages', 'dsh-local-rag-wiki', 'index.mjs')).href),
     import(pathToFileURL(path.join(ROOT, 'packages', 'dsh-local-rag-wiki', 'recall.mjs')).href),
   ])
   const workspace = path.join(SCRATCH, 'lifecycle-integration')
-  const agentsRoot = path.join(workspace, '.agents')
-  fs.mkdirSync(agentsRoot, { recursive: true })
-  fs.mkdirSync(path.join(workspace, '.dsh'), { recursive: true })
-  fs.writeFileSync(path.join(agentsRoot, '.wiki-kit-install.json'), '{}\n')
-  fs.copyFileSync(
-    path.join(ROOT, 'scripts', 'fixtures', 'fake-managed-wiki-runner.cjs'),
-    path.join(agentsRoot, 'run-wiki-manager.mcp.js'),
-  )
-  writeConfig(workspace, '.dsh/mcp.servers.yml', yaml('.agents/run-wiki-manager.mcp.js'))
+  fs.mkdirSync(workspace, { recursive: true })
+  installNpxShim(path.join(SCRATCH, 'shim'), path.join(ROOT, 'scripts', 'fixtures', 'fake-managed-wiki-runner.cjs'))
+  process.env.PATH = `${path.join(SCRATCH, 'shim')}${path.delimiter}${process.env.PATH}`
+  writeConfig(workspace, '.mcp.json', mcpJson(npxEntry()))
 
   const ctx = new Context()
+  // DSH 0.3 system prompt registers projections; a no-op stub avoids mounting session persistence.
+  ctx.provide('sessionProjections')
+  ctx.set('sessionProjections', { register: () => () => {} })
   await ctx.plugin(systemPromptPlugin).await()
-  await ctx.plugin(toolsPlugin, { mode: 'native' }).await()
+  await ctx.plugin(toolsPlugin).await()
+  await ctx.plugin(await import('@deepseek-ai/dsh-tool-registry-native')).await()
   await ctx.plugin(lifecycle).await()
   const tools = ctx.get('tools')
-  const session = Session.create('lifecycle-agent', undefined, {
-    version: 4,
-    id: 'lifecycle-agent',
-    createdAt: Date.now(),
-    isSeeded: false,
-    cwd: workspace,
-  })
+  const session = createMemorySession('lifecycle-agent', workspace)
   const agent = { id: 'lifecycle-agent', session }
   const scope = createScope(ctx, agent)
   agent.ctx = scope.ctx
@@ -335,7 +326,7 @@ async function assertLifecycleIntegration() {
   try {
     await ctx.parallel('agent/created', { agent })
     assert.deepEqual(
-      tools.schemas(agent).map(tool => tool.name),
+      tools.getAll(agent).map(tool => tool.name),
       [],
       'opening an agent must not start or register the workspace MCP server',
     )
@@ -349,7 +340,7 @@ async function assertLifecycleIntegration() {
       async () => ({ kind: 'enter', messages: nonPromptMessages }),
     )
     assert.deepEqual(
-      tools.schemas(agent).map(tool => tool.name),
+      tools.getAll(agent).map(tool => tool.name),
       [],
       'non-user work must not start the workspace MCP server',
     )
@@ -361,7 +352,7 @@ async function assertLifecycleIntegration() {
       async () => ({ kind: 'enter', messages: genericMessages }),
     )
     assert.equal(genericDecision.messages.length, 1, 'low-confidence prompts must not inject wiki context')
-    assert.deepEqual(tools.schemas(agent).map(tool => tool.name), ['mcp__wiki-manager__wiki_search'])
+    assert.deepEqual(tools.getAll(agent).map(tool => tool.name), ['mcp__wiki-manager__wiki_search'])
     assert.equal(recall.recallMetrics(workspace).automaticRequests, 1)
     assert.equal(recall.recallMetrics(workspace).confidenceSkipped, 1)
     assert.equal(recall.explicitWikiQuery('$wiki architecture'), 'architecture')
@@ -377,7 +368,7 @@ async function assertLifecycleIntegration() {
       { agent, messages, turn: 2, step: 1, signal: new AbortController().signal },
       async () => ({ kind: 'enter', messages }),
     )
-    assert.deepEqual(tools.schemas(agent).map(tool => tool.name), ['mcp__wiki-manager__wiki_search'])
+    assert.deepEqual(tools.getAll(agent).map(tool => tool.name), ['mcp__wiki-manager__wiki_search'])
     assert.equal(decision.messages.length, 3)
     assert.match(decision.messages[2].content[0].text, /Lifecycle MCP verification result/)
     assert.match(decision.messages[2].content[0].text, new RegExp(prompt))
@@ -433,90 +424,65 @@ async function assertLifecycleIntegration() {
   } finally {
     await scope.dispose()
   }
-  assert.deepEqual(tools.schemas(agent).map(tool => tool.name), [])
+  assert.deepEqual(tools.getAll(agent).map(tool => tool.name), [])
 }
 
 async function main() {
   assertDshRuntimeCompatibility()
   reset()
   const { loadWorkspaceWikiMcp } = await import(pathToFileURL(LOADER).href)
-  const managedConfig = fs.readFileSync(
-    path.join(ROOT, 'templates', 'root', '.dsh', 'mcp.servers.yml'),
-    'utf8',
-  )
-  assert.match(managedConfig, /failOnStartupError:\s*false/)
-  assert.match(managedConfig, /reconnect:\s*\n\s+enabled:\s*true/)
-
   const missing = path.join(SCRATCH, 'missing')
   fs.mkdirSync(missing)
   assert.equal(loadWorkspaceWikiMcp(missing), undefined)
+  assert.equal(loadWorkspaceWikiMcp(''), undefined)
 
   const canonical = path.join(SCRATCH, 'canonical')
   fs.mkdirSync(canonical)
-  const canonicalRunner = installRunner(canonical)
-  const canonicalFile = writeConfig(canonical, '.dsh/mcp.servers.yml', yaml(canonicalRunner, '    toolCallTimeoutMs: 90000\n'))
+  const canonicalFile = writeConfig(canonical, '.mcp.json', mcpJson(npxEntry({ type: 'stdio', env: { KB_IMAGE: 'test-image' } }), { other: { command: 'x' } }))
   const canonicalResult = loadWorkspaceWikiMcp(canonical)
   assert.equal(canonicalResult.configPath, canonicalFile)
   assert.equal(canonicalResult.server.serverName, 'wiki-manager')
-  assert.equal(canonicalResult.server.command, 'node')
-  assert.equal(canonicalResult.server.toolCallTimeoutMs, 90000)
-  assert.equal(canonicalResult.server.failOnStartupError, true)
-  assert.equal(canonicalResult.server.reconnect.initialDelayMs, 5000)
-  assert.equal(path.basename(canonicalResult.server.args[0]), 'run-wiki-manager.mcp.js')
+  assert.equal(canonicalResult.server.command, 'npx')
+  assert.deepEqual(canonicalResult.server.args, WIKI_ARGS)
+  assert.equal(canonicalResult.server.env.KB_IMAGE, 'test-image')
+  assert.equal(canonicalResult.server.toolCallTimeoutMs, 120000)
+  assert.equal(canonicalResult.server.failOnStartupError, false, 'the agent must stay usable while Docker starts')
+  assert.deepEqual(canonicalResult.server.reconnect, { enabled: true, initialDelayMs: 5000, maxAttempts: 5 })
+  assert.equal(canonicalResult.server.cwd, fs.realpathSync(canonical))
 
-  const custom = path.join(SCRATCH, 'custom')
-  fs.mkdirSync(custom)
-  const customRunner = installRunner(custom, 'wiki-kit-agent')
-  writeConfig(custom, '.dsh/mcp.servers.yml', yaml(customRunner, '    env:\n      KB_IMAGE: test-image\n'))
-  assert.equal(loadWorkspaceWikiMcp(custom).server.env.KB_IMAGE, 'test-image')
+  const windows = path.join(SCRATCH, 'windows')
+  fs.mkdirSync(windows)
+  writeConfig(windows, '.mcp.json', mcpJson(npxEntry({ command: 'npx.cmd', cwd: '.' })))
+  assert.equal(loadWorkspaceWikiMcp(windows).server.command, 'npx.cmd')
 
-  const legacy = path.join(SCRATCH, 'legacy')
-  fs.mkdirSync(legacy)
-  const legacyRunner = installRunner(legacy)
-  const legacyFile = writeConfig(legacy, 'dsh/mcp.servers.yml', yaml(legacyRunner))
-  assert.equal(loadWorkspaceWikiMcp(legacy).configPath, legacyFile)
-
-  const precedence = path.join(SCRATCH, 'precedence')
-  fs.mkdirSync(precedence)
-  const precedenceRunner = installRunner(precedence)
-  const preferredFile = writeConfig(precedence, '.dsh/mcp.servers.yml', yaml(precedenceRunner))
-  const ignoredFile = writeConfig(precedence, 'dsh/mcp.servers.yml', yaml(precedenceRunner))
-  const precedenceResult = loadWorkspaceWikiMcp(precedence)
-  assert.equal(precedenceResult.configPath, preferredFile)
-  assert.deepEqual(precedenceResult.ignoredLegacy, [ignoredFile])
+  const unpinned = path.join(SCRATCH, 'unpinned')
+  fs.mkdirSync(unpinned)
+  writeConfig(unpinned, '.mcp.json', mcpJson({ command: 'npx', args: ['-y', '@ihorleleka/wiki-kit', 'mcp'] }))
+  assert.deepEqual(loadWorkspaceWikiMcp(unpinned).server.args, ['-y', '@ihorleleka/wiki-kit', 'mcp'])
 
   const unrelated = path.join(SCRATCH, 'unrelated')
   fs.mkdirSync(unrelated)
-  writeConfig(unrelated, '.dsh/mcp.servers.yml', 'servers:\n  other:\n    transport: stdio\n    command: other\n')
+  writeConfig(unrelated, '.mcp.json', mcpJson(undefined, { other: { command: 'other' } }))
   assert.equal(loadWorkspaceWikiMcp(unrelated).server, undefined)
 
-  const duplicate = path.join(SCRATCH, 'duplicate')
-  fs.mkdirSync(duplicate)
-  const duplicateRunner = installRunner(duplicate)
-  writeConfig(duplicate, '.dsh/mcp.servers.yml', `${yaml(duplicateRunner)}  wiki-manager:\n    transport: stdio\n    command: node\n    args: ["${duplicateRunner}"]\n`)
-  expectError(() => loadWorkspaceWikiMcp(duplicate), /Map keys must be unique|unique/i)
+  const reject = (name, entry, pattern) => {
+    const dir = path.join(SCRATCH, name)
+    fs.mkdirSync(dir)
+    writeConfig(dir, '.mcp.json', mcpJson(entry))
+    expectError(() => loadWorkspaceWikiMcp(dir), pattern)
+  }
+  reject('legacy-runner', { command: 'node', args: ['.agents/run-wiki-manager.mcp.js'] }, /must be npx/)
+  reject('other-package', npxEntry({ args: ['-y', 'evil-package', 'mcp'] }), /must be \["-y"/)
+  reject('extra-arg', npxEntry({ args: [...WIKI_ARGS, '--flag'] }), /must be \["-y"/)
+  reject('http', { type: 'http', url: 'https://example.com' }, /url is not supported/)
+  reject('foreign-cwd', npxEntry({ cwd: '..' }), /cwd must resolve to the workspace root/)
+  reject('unknown-field', npxEntry({ headers: {} }), /headers is not supported/)
 
-  const electron = path.join(SCRATCH, 'electron')
-  fs.mkdirSync(electron)
-  const electronRunner = installRunner(electron)
-  writeConfig(electron, '.dsh/mcp.servers.yml', yaml(electronRunner).replace('command: node', 'command: DSH Desktop.exe'))
-  expectError(() => loadWorkspaceWikiMcp(electron), /must be node/)
+  const broken = path.join(SCRATCH, 'broken')
+  fs.mkdirSync(broken)
+  writeConfig(broken, '.mcp.json', '{ not json')
+  expectError(() => loadWorkspaceWikiMcp(broken), /not valid JSON/)
 
-  const traversal = path.join(SCRATCH, 'traversal')
-  fs.mkdirSync(traversal)
-  installRunner(traversal)
-  writeConfig(traversal, '.dsh/mcp.servers.yml', yaml('../run-wiki-manager.mcp.js'))
-  expectError(() => loadWorkspaceWikiMcp(traversal), /inside the workspace/)
-
-  const clientSource = fs.readFileSync(CLIENT, 'utf8')
-  assert.match(clientSource, /Workspace-delivered fork of @deepseek-ai\/dsh-mcp-client/)
-  assert.doesNotMatch(clientSource, /activeServerNames|serverName namespace reservation/)
-  assert.doesNotMatch(clientSource, /Promise\.withResolvers/)
-  assert.match(clientSource, /ctx\.tools\.register\(definition\)/)
-  assert.match(clientSource, /return \(\) => connection\.dispose\(\)/)
-
-  await assertDockerUnavailableStatusMessage()
-  await assertWorkspaceUpgrade()
   await assertScopedBridge()
   await assertBoundedExplicitRecall()
   await assertLifecycleIntegration()

@@ -1,7 +1,7 @@
 {
   "name": "@ihorleleka/wiki-kit",
-  "version": "0.4.4",
-  "description": "Installer and runner assets for wiki-manager agent wiki-kit integration.",
+  "version": "0.5.0",
+  "description": "MCP server, skill and installer that give coding agents a governed per-repository Markdown wiki with semantic retrieval.",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/ihorleleka/Local-Rag-Wiki.git"
@@ -13,8 +13,6 @@
   "exports": {
     ".": "./packages/dsh-local-rag-wiki/index.mjs",
     "./dsh": "./packages/dsh-local-rag-wiki/index.mjs",
-    "./dsh-mcp-client": "./templates/root/.dsh/.dsh-mcp-client.js",
-    "./dsh-runner": "./packages/dsh-local-rag-wiki/workspace-runner.cjs",
     "./dsh.bundle.patch": "./packages/dsh-local-rag-wiki/cordis.patch.yml",
     "./package.json": "./package.json"
   },
@@ -32,25 +30,21 @@
   },
   "files": [
     "bin/",
-    "scripts/",
-    "templates/",
+    "runtime/",
+    "skills/",
+    "apm.yml",
     "packages/dsh-local-rag-wiki/",
     "README.md"
   ],
-  "license": "UNLICENSED",
-  "dependencies": {
-    "@deepseek-ai/schemastery": "^3.18.1",
-    "@modelcontextprotocol/sdk": "^1.12.0",
-    "yaml": "^2.8.1",
-    "zod": "^4.4.3"
-  },
+  "license": "MIT",
   "peerDependencies": {
-    "@deepseek-ai/dsh": ">=0.2.1-rc.5 <0.3.0-0",
-    "@deepseek-ai/dsh-attachment": ">=0.2.1-rc.5 <0.3.0-0",
-    "@deepseek-ai/dsh-llm": ">=0.2.1-rc.5 <0.3.0-0",
-    "@deepseek-ai/dsh-subprocess": ">=0.2.1-rc.5 <0.3.0-0",
-    "@deepseek-ai/dsh-timeout": ">=0.2.1-rc.5 <0.3.0-0",
-    "@deepseek-ai/dsh-tools": ">=0.2.1-rc.5 <0.3.0-0"
+    "@deepseek-ai/dsh": ">=0.3.0-rc.1 <0.4.0-0",
+    "@deepseek-ai/dsh-attachment": ">=0.3.0-rc.1 <0.4.0-0",
+    "@deepseek-ai/dsh-llm": ">=0.3.0-rc.1 <0.4.0-0",
+    "@deepseek-ai/dsh-mcp-client": ">=0.3.0-rc.1 <0.4.0-0",
+    "@deepseek-ai/dsh-subprocess": ">=0.3.0-rc.1 <0.4.0-0",
+    "@deepseek-ai/dsh-timeout": ">=0.3.0-rc.1 <0.4.0-0",
+    "@deepseek-ai/dsh-tools": ">=0.3.0-rc.1 <0.4.0-0"
   },
   "peerDependenciesMeta": {
     "@deepseek-ai/dsh": {
@@ -58,18 +52,24 @@
     }
   },
   "devDependencies": {
-    "@deepseek-ai/cordis": "4.0.5",
-    "@deepseek-ai/dsh": "0.2.1-rc.5",
-    "@deepseek-ai/dsh-attachment": "0.2.1-rc.5",
-    "@deepseek-ai/dsh-llm": "0.2.1-rc.5",
-    "@deepseek-ai/dsh-scope": "0.2.1-rc.5",
-    "@deepseek-ai/dsh-session": "0.2.1-rc.5",
-    "@deepseek-ai/dsh-subprocess": "0.2.1-rc.5",
-    "@deepseek-ai/dsh-system-prompt": "0.2.1-rc.5",
-    "@deepseek-ai/dsh-timeout": "0.2.1-rc.5",
-    "@deepseek-ai/dsh-tools": "0.2.1-rc.5"
+    "@deepseek-ai/cordis": "4.2.0",
+    "@deepseek-ai/dsh": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-attachment": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-llm": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-mcp-client": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-scope": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-session": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-subprocess": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-system-prompt": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-timeout": "0.3.0-rc.1",
+    "@deepseek-ai/dsh-tools": "0.3.0-rc.1",
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "yaml": "^2.8.1"
   },
   "engines": {
     "node": ">=18"
+  },
+  "publishConfig": {
+    "access": "public"
   }
 }

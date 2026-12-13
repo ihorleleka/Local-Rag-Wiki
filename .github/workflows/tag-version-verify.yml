@@ -12,17 +12,10 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
+      - uses: actions/checkout@v4
       - name: Resolve semver from tag
         id: version
-        shell: bash
-        run: |
-          RAW="${GITHUB_REF_NAME}"
-          VERSION="${RAW#v}"
-          if [[ ! "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "Release tag must be X.Y.Z or vX.Y.Z; received: ${RAW}" >&2
-            exit 1
-          fi
-          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+        uses: ./.github/actions/release-version
 
   verify-wiki-kit:
     runs-on: ubuntu-latest

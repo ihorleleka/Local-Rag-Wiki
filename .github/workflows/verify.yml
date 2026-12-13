@@ -41,7 +41,7 @@ jobs:
       - name: Pull pinned MCP image
         shell: bash
         run: |
-          image=$(node -p "require('./templates/root/.agents/wiki-manager-contract.js').DEFAULT_IMAGE")
+          image=$(node -p "require('./runtime/wiki-manager-contract.js').DEFAULT_IMAGE")
           docker pull "$image"
       - name: Exercise Docker and MCP runner
         run: npm run verify:runner

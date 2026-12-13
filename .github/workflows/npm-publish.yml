@@ -1,0 +1,65 @@
+name: npm Publish
+
+# Publishes @ihorleleka/wiki-kit to npm when a release tag (X.Y.Z or vX.Y.Z) is
+# pushed. Agent configs launch `npx -y @ihorleleka/wiki-kit@<version> mcp`, so a
+# release is only usable once this job has finished: it runs beside the Docker
+# image release for the same tag.
+#
+# Authentication is npm trusted publishing (OIDC): no token or secret is stored.
+# Setup (once): on npmjs.com open the package > Settings > Trusted Publisher,
+# choose GitHub Actions, and enter this repository and the workflow file name
+# npm-publish.yml (leave the environment empty). The package must already exist
+# on npm, so the very first version has to be published by hand.
+
+on:
+  push:
+    tags:
+      - "*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write # npm provenance
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - name: Require npm with trusted publishing support (>= 11.5.1)
+        run: |
+          node -e "const [a,b,c]=process.argv[1].split('.').map(Number);process.exit(a>11||(a===11&&(b>5||(b===5&&c>=1)))?0:1)" "$(npm -v)" || npm install -g npm@^11.5.1
+          npm -v
+      - name: Resolve release version
+        id: version
+        uses: ./.github/actions/release-version
+      - name: Check package and APM versions match the tag
+        shell: bash
+        run: |
+          VERSION="${{ steps.version.outputs.version }}"
+          test "$(node -p "require('./package.json').version")" = "${VERSION}"
+          grep -qE "^version: ${VERSION}\$" apm.yml
+          grep -q "@ihorleleka/wiki-kit@${VERSION}\"" apm.yml
+      - run: npm ci
+      - run: npm test
+      - name: Skip when this version is already on npm
+        id: published
+        shell: bash
+        run: |
+          NAME="$(node -p "require('./package.json').name")"
+          VERSION="$(node -p "require('./package.json').version")"
+          if npm view "${NAME}@${VERSION}" version >/dev/null 2>&1; then
+            echo "already=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "already=false" >> "${GITHUB_OUTPUT}"
+          fi
+      - name: Publish
+        if: steps.published.outputs.already != 'true'
+        run: npm publish --access public

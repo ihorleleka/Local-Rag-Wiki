@@ -1,0 +1,11 @@
+name: local-rag-wiki
+version: 0.5.0
+description: Governed project wiki for coding agents - skill plus the wiki-manager MCP server (Docker-hosted retrieval service).
+license: MIT
+dependencies:
+  mcp:
+    - name: wiki-manager
+      registry: false
+      transport: stdio
+      command: npx
+      args: ["-y", "@ihorleleka/wiki-kit@0.5.0", "mcp"]

@@ -51,3 +51,4 @@ $RECYCLE.BIN/
 
 # Node package installation
 node_modules/
+runtime/.legacy-runner.verify.js

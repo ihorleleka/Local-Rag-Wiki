@@ -1,10 +1,8 @@
-import * as mcpClient from '../../templates/root/.dsh/.dsh-mcp-client.js'
+import * as mcpClient from '@deepseek-ai/dsh-mcp-client'
 import { createDeveloperMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
 import { explicitWikiQuery, noteAutomaticSkip, recordInjectedContext, retrieveWikiTiers } from './recall.mjs'
 import { textFrom } from './text.mjs'
-import path from 'node:path'
 import { loadWorkspaceWikiMcp } from './workspace-mcp.mjs'
-import { upgradeWorkspaceIfNeeded } from './workspace-upgrade.mjs'
 
 export const name = 'local-rag-wiki-lifecycle'
 const MESSAGE_SOURCE_KIND = 'local-rag-wiki'
@@ -99,16 +97,17 @@ function resultText(result) {
 async function executeWikiSearch(agent, payload, arguments_) {
   const tools = agent.ctx.get('tools')
   if (!tools?.get(WIKI_SEARCH_TOOL, agent)) throw new Error(`${WIKI_SEARCH_TOOL} is not available in the active agent scope`)
-  const result = await tools.execute({
-    callId: `${agent.session.id}:wiki-recall:${payload.turn}:${payload.step}:${arguments_.depth}`,
-    name: WIKI_SEARCH_TOOL,
-    arguments: arguments_,
+  const callId = `${agent.session.id}:wiki-recall:${payload.turn}:${payload.step}:${arguments_.depth}`
+  const batch = await tools.execute({
+    calls: [{ type: 'tool-call', id: callId, name: WIKI_SEARCH_TOOL, arguments: JSON.stringify(arguments_) }],
     // Retrieval is shared and bounded by the MCP tool timeout. A single caller
     // abort only stops waiting in retrieveWikiTiers; it must not cancel another
     // agent's in-flight workspace query.
     signal: new AbortController().signal,
     agent,
   })
+  const result = batch.results.find(entry => entry.callId === callId)?.result
+  if (!result) throw new Error(`${WIKI_SEARCH_TOOL} returned no result`)
   if (result.isError) throw new Error(result.error?.message || resultText(result) || `${WIKI_SEARCH_TOOL} failed`)
   return resultText(result)
 }
@@ -118,34 +117,6 @@ export function apply(ctx) {
   const mcpReady = new Map()
   const mcpMounts = new Map()
   const recalledTurns = new Map()
-  // Shared across agents: a DSH profile can open concurrent sessions for the
-  // same repository, but an older workspace must only invoke its updater once.
-  const upgradeReady = new Map()
-
-  const ensureWorkspaceUpgrade = async agentsRoot => {
-    let ready = upgradeReady.get(agentsRoot)
-    if (!ready) {
-      ready = upgradeWorkspaceIfNeeded(agentsRoot)
-        .then(result => {
-          if (result.upgraded) {
-            console.info(`[local-rag-wiki] upgraded workspace wiki-kit from ${result.workspace} to ${result.plugin}`)
-          }
-          return result
-        })
-        .catch(error => {
-          // An existing managed runner remains usable if an opportunistic
-          // refresh fails (for example Docker is not currently available).
-          // Clear the shared attempt so a later agent can retry while the
-          // workspace marker still reports an older wiki-kit version.
-          upgradeReady.delete(agentsRoot)
-          console.warn(`[local-rag-wiki] automatic wiki-kit upgrade failed: ${error.message}`)
-          return { upgraded: false, error }
-        })
-      upgradeReady.set(agentsRoot, ready)
-    }
-    return ready
-  }
-
   const mountWikiMcp = agent => {
     const existing = mcpReady.get(agent.id)
     if (existing) return existing
@@ -162,21 +133,6 @@ export function apply(ctx) {
     if (!discovered?.server) return undefined
 
     const operation = (async () => {
-      // The validated runner path is always adjacent to the installation marker.
-      // Upgrade before mounting so the first MCP connection sees the refreshed
-      // workspace payload, then validate the updated configuration again.
-      await ensureWorkspaceUpgrade(path.dirname(discovered.server.args[0]))
-      try {
-        discovered = loadWorkspaceWikiMcp(workspace)
-      } catch (error) {
-        console.warn(`[local-rag-wiki] ignored invalid workspace MCP config after upgrade: ${error.message}`)
-        return false
-      }
-      if (!discovered?.server) return false
-      if (discovered.ignoredLegacy.length > 0) {
-        console.warn(`[local-rag-wiki] ${discovered.configPath} takes precedence over legacy ${discovered.ignoredLegacy.join(', ')}`)
-      }
-
       const subprocess = agent.ctx.get('subprocess')
       const command = subprocess
         ? await subprocess.resolveExecutable(discovered.server.command)

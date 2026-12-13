@@ -2,6 +2,7 @@
 
 const { spawn } = require("child_process");
 const path = require("path");
+const fs = require("fs");
 const http = require("http");
 const net = require("net");
 const { StringDecoder } = require("string_decoder");
@@ -12,7 +13,9 @@ const {
 } = require("./wiki-manager-contract");
 const manifest = require("./wiki-manager-manifest");
 
-const ROOT = path.resolve(__dirname, "..");
+// The repository is the directory the MCP client starts the server in. The runner
+// ships inside the npm package, so its own location says nothing about the repo.
+const ROOT = path.resolve(process.env.KB_WORKSPACE_ROOT || process.cwd());
 // Docker image (and tag) that provides the kb-service MCP knowledge service.
 const IMAGE = process.env.KB_IMAGE || DEFAULT_IMAGE;
 const MIN_PORT = 1111;
@@ -466,6 +469,9 @@ async function removeContainer() {
 
 async function startContainer(port) {
   const wikiPath = path.join(ROOT, "wiki");
+  // The wiki is bind-mounted into the container; create it so Docker does not
+  // create a root-owned directory on first start.
+  fs.mkdirSync(wikiPath, { recursive: true });
   const rerankerEnabled = ["1", "true", "yes", "on"].includes(
     KB_RERANKER.trim().toLowerCase()
   );
@@ -932,16 +938,10 @@ function startHttpBridge(mcpUrl) {
   startStdioBridge((writeJson) => createMcpMessageHandler(mcpUrl, writeJson));
 }
 
-function runnerRelativePath() {
-  return path.relative(ROOT, __filename).replace(/\\/g, "/");
-}
-
 function recoveryCommands() {
-  const runner = runnerRelativePath();
   return (
-    `Recovery: in the repository root run \`KB_LIFECYCLE_COMMAND=start node ${runner}\` ` +
-    "(PowerShell: `$env:KB_LIFECYCLE_COMMAND='start'; node " + runner + "`) or " +
-    "`npx github:ihorleleka/Local-Rag-Wiki start .`, then retry. " +
+    "Recovery: in the repository root run `npx -y @ihorleleka/wiki-kit start .` " +
+    "(or `doctor . --live` to diagnose), then retry. " +
     "A client that listed no wiki_* tools needs a new session (or /mcp reconnect) to get them."
   );
 }

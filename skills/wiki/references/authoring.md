@@ -87,7 +87,7 @@ silent aging misleads. Set `last_verified` only after checking the claim.
 - One writer per note. Delegated agents return findings to the lead, which
   writes them.
 - Local-file mode (or another worktree): edit files directly, keep the shape
-  above, and validate with `npx github:ihorleleka/Local-Rag-Wiki schema-report <path>`.
+  above, and validate with `npx -y @ihorleleka/wiki-kit schema-report <path>`.
 
 ## Audits
 

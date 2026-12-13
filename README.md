@@ -17,16 +17,32 @@ Works with Claude Code, Codex, OpenCode, VS Code, and DeepSeek Harness.
 From your repository root, with Docker running:
 
 ```bash
-npx github:ihorleleka/Local-Rag-Wiki install .
+npx -y @ihorleleka/wiki-kit install .
 ```
 
-This adds a `wiki/` folder, a short section in `AGENTS.md` (imported by
-`CLAUDE.md`), the `wiki` skill, and `wiki-manager` MCP entries for each supported
-client. Your existing instructions and MCP servers are kept. Commit the result.
+This adds the `wiki` skill and a `wiki-manager` MCP entry (`.mcp.json`, plus `.vscode/mcp.json`).
+Every entry runs `npx -y @ihorleleka/wiki-kit@<version> mcp`, so no scripts are copied into your repo.
+The `wiki/` folder is created when the container first starts. Your existing instructions and MCP
+servers are kept, and wiki-only text left in `AGENTS.md`/`CLAUDE.md` by older versions is removed.
+Commit the result.
 
 Then open a new agent session in the repository root and check that the
 `wiki_*` tools are listed (`/mcp` in Claude Code). Accept the project MCP trust
 prompt if your client shows one.
+
+### With APM
+
+The repository is also an [APM](https://github.com/microsoft/apm) package (`apm.yml`, `skills/wiki/`)
+that declares the same `wiki-manager` entry, so APM writes the skill and the MCP configs for every
+target it supports (Claude Code, Copilot, Codex, opencode, Cursor, Gemini):
+
+```bash
+apm install ihorleleka/Local-Rag-Wiki
+```
+
+APM holds back MCP servers declared by dependencies until you approve them (`apm approve`) or
+re-declare the entry in your own `apm.yml`. VS Code has no APM target; run the `npx` installer for
+`.vscode/mcp.json`.
 
 ## Day-to-day use
 
@@ -46,24 +62,23 @@ Most commits need no wiki change. Ask your agent to update the wiki when a
 contract, decision, or rule changes, and to check note health with:
 
 ```bash
-npx github:ihorleleka/Local-Rag-Wiki schema-report .
+npx -y @ihorleleka/wiki-kit schema-report .
 ```
 
 ## Update
 
-From inside the repository (no `npx` needed):
+Re-run the installer; it pins the new version in every config and removes files older versions left behind:
 
 ```bash
-.agents\update-wiki-kit.cmd --force      # Windows
-sh .agents/update-wiki-kit.sh --force    # macOS / Linux
+npx -y @ihorleleka/wiki-kit@latest update .
 ```
 
 ## Troubleshooting
 
 ```bash
-npx github:ihorleleka/Local-Rag-Wiki status .
-npx github:ihorleleka/Local-Rag-Wiki doctor . --live
-npx github:ihorleleka/Local-Rag-Wiki restart .
+npx -y @ihorleleka/wiki-kit status .
+npx -y @ihorleleka/wiki-kit doctor . --live
+npx -y @ihorleleka/wiki-kit restart .
 ```
 
 - **`wiki_*` tools missing:** start the service with `start .`, then open a new
@@ -73,7 +88,7 @@ npx github:ihorleleka/Local-Rag-Wiki restart .
   downloads an ~80 MB model). Retry in a minute.
 - **Slow first call after a reboot:** use `start . --keep-warm` to keep the
   container running across restarts.
-- **Search without MCP:** `npx github:ihorleleka/Local-Rag-Wiki search . "<query>"`.
+- **Search without MCP:** `npx -y @ihorleleka/wiki-kit search . "<query>"`.
 
 `start .`, `stop .`, and `pull .` work the same way.
 
@@ -82,10 +97,10 @@ npx github:ihorleleka/Local-Rag-Wiki restart .
 Install the bundle once into the DSH profile you use, then restart it:
 
 ```bash
-dsh plugin --profile web add github:ihorleleka/Local-Rag-Wiki
+dsh plugin --profile web add @ihorleleka/wiki-kit
 ```
 
-Open an installed repository as the workspace. The wiki tools appear on the first
+Open an installed repository as the workspace; the bundle reads the `wiki-manager` entry from `.mcp.json`. The wiki tools appear on the first
 prompt, and relevant notes are suggested automatically; prefix a prompt with
 `$wiki ` to always search.
 
@@ -97,4 +112,4 @@ prompt, and relevant notes are suggested automatically; prefix a prompt with
 
 ## License
 
-MIT (see [kb-service/LICENSE](./kb-service/LICENSE)).
+MIT (see [LICENSE](./LICENSE)).

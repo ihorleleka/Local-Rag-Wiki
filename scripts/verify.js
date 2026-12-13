@@ -11,9 +11,6 @@ process.env.WIKI_KIT_SKIP_DOCKER = "1";
 
 const ROOT = path.resolve(__dirname, "..");
 const ARTIFACTS_ROOT = path.join(ROOT, ".artifacts");
-const DEFAULT_SMOKE_ROOT = path.join(ARTIFACTS_ROOT, "verify-smoke-default");
-const CUSTOM_SMOKE_ROOT = path.join(ARTIFACTS_ROOT, "verify-smoke-custom");
-const DEFAULT_PACKAGE_SOURCE = "github:ihorleleka/Local-Rag-Wiki";
 const NPM = process.platform === "win32" ? "npm.cmd" : "npm";
 const PACKAGE_METADATA = require(path.join(ROOT, "package.json"));
 const {
@@ -23,10 +20,7 @@ const {
   classifyCompatibility,
 } = require(path.join(
   ROOT,
-  "templates",
-  "root",
-  ".agents",
-  "wiki-manager-contract.js"
+  "runtime", "wiki-manager-contract.js"
 ));
 
 function fail(message) {
@@ -147,96 +141,10 @@ function readJson(file) {
   return JSON.parse(stripped.replace(/,\s*([}\]])/g, "$1"));
 }
 
-function assertDeliveredSurface(targetRoot, agentsDir) {
-  const consumerAgentsPath = path.join(targetRoot, "AGENTS.md");
-  const wikiSkillPath = path.join(targetRoot, agentsDir, "skills", "wiki", "SKILL.md");
-  const dshMcpPath = path.join(targetRoot, ".dsh", "mcp.servers.yml");
-  const dshMcpClientPath = path.join(targetRoot, ".dsh", ".dsh-mcp-client.js");
-  const dshModulePath = path.join(targetRoot, ".dsh", "package.json");
-  const consumerPolicy = fs.readFileSync(consumerAgentsPath, "utf8");
-  assert(
-    consumerPolicy.includes(`${agentsDir}/skills/wiki/SKILL.md`),
-    "AGENTS.md must name the delivered skill for clients without native skill discovery"
-  );
-  for (const relativePath of ["SKILL.md", "references/authoring.md", "references/recovery.md", "agents/openai.yaml"]) {
-    const deliveredPath = path.join(path.dirname(wikiSkillPath), relativePath);
-    const actual = fs.readFileSync(deliveredPath, "utf8");
-    const templatePath = path.join(ROOT, "templates", "root", ".agents", "skills", "wiki", relativePath);
-    const expected = fs.readFileSync(templatePath, "utf8");
-    assert(actual === expected, `delivered wiki guidance differs from its template: ${relativePath}`);
-    if (relativePath === "SKILL.md") {
-      const frontmatter = actual.match(/^---\r?\n([\s\S]*?)\r?\n---/);
-      assert(frontmatter, "wiki skill must include discoverable YAML frontmatter");
-      const metadata = YAML.parse(frontmatter[1]);
-      assert(metadata.name === "wiki" && metadata.description?.trim(), "wiki skill routing metadata is invalid");
-    }
-    for (const match of actual.matchAll(/\[[^\]]+\]\(([^)]+\.md)(?:#[^)]*)?\)/g)) {
-      assert(
-        fs.existsSync(path.resolve(path.dirname(deliveredPath), match[1])),
-        `wiki guidance references missing file: ${match[1]}`
-      );
-    }
-  }
-  const claudePolicy = fs.readFileSync(path.join(targetRoot, "CLAUDE.md"), "utf8");
-  for (const marker of ["<!-- BEGIN WIKI-KIT MANAGED WIKI POLICY -->", "<!-- END WIKI-KIT MANAGED WIKI POLICY -->"]) {
-    assert(claudePolicy.split(marker).length - 1 === 1, "managed CLAUDE policy markers are missing or duplicated");
-  }
-  const managedClaudeBlock = claudePolicy.slice(
-    claudePolicy.indexOf("<!-- BEGIN WIKI-KIT MANAGED WIKI POLICY -->"),
-    claudePolicy.indexOf("<!-- END WIKI-KIT MANAGED WIKI POLICY -->")
-  ).split(/\r?\n/).slice(1).join("\n").trim();
-  assert(managedClaudeBlock === "@AGENTS.md", "managed CLAUDE.md block must contain only the @AGENTS.md import");
-  for (const relativePath of ["SKILL.md", "references/authoring.md", "references/recovery.md"]) {
-    const canonical = fs.readFileSync(path.join(ROOT, "templates", "root", ".agents", "skills", "wiki", relativePath));
-    const native = fs.readFileSync(path.join(targetRoot, ".claude", "skills", "wiki", relativePath));
-    assert(native.equals(canonical), `native Claude wiki guidance differs from canonical template: ${relativePath}`);
-  }
-  const claudeConfig = readJson(path.join(targetRoot, ".mcp.json"));
-  assert(claudeConfig.mcpServers?.["wiki-manager"]?.command === "node", "root Claude MCP command is incorrect");
-  assert(claudeConfig.mcpServers["wiki-manager"].args?.[0] === `${agentsDir}/run-wiki-manager.mcp.js`, "root Claude MCP runner path is incorrect");
-  // AGENTS.md stays short: it only points at the recovery reference, which owns the steps.
-  for (const expected of ["rather than silently using local files", `${agentsDir}/skills/wiki/references/recovery.md`]) {
-    assert(consumerPolicy.includes(expected), `AGENTS.md recovery pointer is missing: ${expected}`);
-  }
-  const recoveryGuide = fs.readFileSync(path.join(path.dirname(wikiSkillPath), "references", "recovery.md"), "utf8");
-  for (const expected of [
-    "KB_LIFECYCLE_COMMAND=start node .agents/run-wiki-manager.mcp.js",
-    "KB_ATTACH_ONLY=1",
-    "do not switch to local files silently",
-    "new session",
-    "schema-report",
-    "MCP_TIMEOUT=150000",
-  ]) {
-    assert(recoveryGuide.includes(expected), `wiki recovery reference is missing: ${expected}`);
-  }
-  const claudeSettings = readJson(path.join(targetRoot, ".claude", "settings.json"));
-  assert(claudeSettings.env?.MCP_TIMEOUT === "150000", "Claude Code settings must set MCP_TIMEOUT=150000 like Codex and OpenCode");
-  assert(fs.existsSync(path.join(targetRoot, agentsDir, "wiki-manager-manifest.js")), "static MCP manifest was not installed beside the runner");
-  assert(fs.existsSync(dshMcpClientPath), "agent-scoped DSH MCP client missing from .dsh");
-  assert(!fs.existsSync(path.join(targetRoot, ".dsh-mcp-client.js")), "DSH MCP client leaked into repository root");
-  assert(readJson(dshModulePath).type === "module", ".dsh MCP client is not in an ESM package scope");
-  // The runner, contract and manifest are CommonJS; host repos often declare "type": "module".
-  assert(
-    readJson(path.join(targetRoot, agentsDir, "package.json")).type === "commonjs",
-    "delivered agent runner is not in a CommonJS package scope"
-  );
-  const dshServer = YAML.parse(fs.readFileSync(dshMcpPath, "utf8")).servers?.["wiki-manager"];
-  assert(dshServer?.command === "node", "DSH wiki-manager command is incorrect");
-  assert(dshServer?.args?.[0] === `${agentsDir}/run-wiki-manager.mcp.js`, "DSH runner path is incorrect");
-  const runner = fs.readFileSync(path.join(targetRoot, dshServer.args[0]), "utf8");
-  assert(
-    /"--ulimit"\s*,\s*"core=0:0"/.test(runner),
-    "installed MCP runner is missing the zero soft/hard core limit"
-  );
-}
-
 function assertRepositoryUniqueResourceNames() {
   const runnerPath = path.join(
     ROOT,
-    "templates",
-    "root",
-    ".agents",
-    "run-wiki-manager.mcp.js"
+    "runtime", "run-wiki-manager.mcp.js"
   );
   const { deriveResourceNames, wikiMountMatches } = require(runnerPath);
   const wikiHere = path.join(ARTIFACTS_ROOT, "identity-a", "same-repo", "wiki");
@@ -273,24 +181,6 @@ function assertRepositoryUniqueResourceNames() {
   assert(overrides.containerName === "explicit-container", "KB_CONTAINER_NAME override was not preserved");
   assert(overrides.kbVolume === "explicit-kb-volume", "KB_VOLUME override was not preserved");
   assert(overrides.hfCacheVolume === "explicit-hf-cache", "HF_CACHE_VOLUME override was not preserved");
-}
-
-function assertInstall(targetRoot, agentsDir, expectedPackageSource = null) {
-  const packageJson = PACKAGE_METADATA;
-  const marker = readJson(path.join(targetRoot, agentsDir, ".wiki-kit-install.json"));
-
-  const expectedSource = expectedPackageSource || DEFAULT_PACKAGE_SOURCE;
-  assert(marker.package === expectedSource, "install marker package source changed unexpectedly");
-  assert(marker.packageName === packageJson.name, "install marker packageName does not match package.json");
-  assert(marker.version === packageJson.version, "install marker version does not match package.json");
-  assert(marker.agentsDir === agentsDir, "install marker agentsDir does not match install option");
-  assert(marker.defaultImage === DEFAULT_IMAGE, "install marker does not record the pinned image");
-  assert(marker.containerName === undefined, "install marker must not record a path-derived container name that goes stale after a move");
-
-  assertDeliveredSurface(targetRoot, agentsDir);
-
-  const status = run(process.execPath, [path.join(ROOT, "bin", "wiki-kit.js"), "status", targetRoot]);
-  assert(status.stdout.includes("MCP configs: 5 current, 0 changed, 0 missing, 0 invalid"), "installed MCP configurations are not current");
 }
 
 function assertCompatibilityClassification() {
@@ -341,72 +231,6 @@ function assertReleaseWorkflowImageRepository() {
   );
 }
 
-function assertMergedInstall(targetRoot, agentsDir) {
-  const agentsPolicy = fs.readFileSync(path.join(targetRoot, "AGENTS.md"), "utf8");
-  assert(
-    agentsPolicy.split("<!-- BEGIN WIKI-KIT MANAGED WIKI POLICY -->").length - 1 === 1 &&
-      agentsPolicy.split("<!-- END WIKI-KIT MANAGED WIKI POLICY -->").length - 1 === 1,
-    "managed AGENTS policy markers are missing or duplicated"
-  );
-
-  const vscodeConfig = readJson(path.join(targetRoot, ".vscode", "mcp.json"));
-  assert(vscodeConfig.servers["other-wiki-kit"], "existing VS Code MCP server was not preserved");
-  assert(vscodeConfig.servers["wiki-manager"], "wiki-manager VS Code MCP server was not merged");
-  assert(vscodeConfig.servers["wiki-manager"].type === "stdio", "VS Code MCP type was not refreshed");
-  assert(
-    vscodeConfig.servers["wiki-manager"].cwd === "${workspaceFolder}",
-    "VS Code MCP working directory was not refreshed"
-  );
-  assert(
-    vscodeConfig.servers["wiki-manager"].args[0] === "${workspaceFolder}/.agents/run-wiki-manager.mcp.js",
-    "VS Code MCP runner path was not refreshed"
-  );
-
-  const claudeConfig = readJson(path.join(targetRoot, ".mcp.json"));
-  assert(claudeConfig.mcpServers["other-wiki-kit"]?.args?.[0] === "other.js", "existing root Claude MCP server was not preserved");
-  assert(claudeConfig.mcpServers["wiki-manager"], "wiki-manager root Claude MCP server was not merged");
-  assert(claudeConfig.userOwned === "keep", "unrelated root Claude MCP configuration was not preserved");
-  const localSettings = readJson(path.join(targetRoot, ".claude", "settings.local.json"));
-  assert(JSON.stringify(localSettings.hooks || {}).includes("node user-hook.js"), "unrelated Claude hook was not preserved");
-  assert(JSON.stringify(localSettings.hooks || {}).includes("auto-capture.js"), "existing Claude hooks were unexpectedly removed");
-  const claudePolicy = fs.readFileSync(path.join(targetRoot, "CLAUDE.md"), "utf8");
-  assert(claudePolicy.includes("Local Claude Knowledge Scope content."), "local CLAUDE instructions were overwritten");
-  assert(claudePolicy.includes("# More Claude instructions"), "trailing local CLAUDE instructions were overwritten");
-  assert(fs.readFileSync(path.join(targetRoot, ".claude", "skills", "custom", "SKILL.md"), "utf8") === "# Custom Claude\n", "custom native Claude skill was overwritten");
-
-  const opencodeConfig = readJson(path.join(targetRoot, "opencode.jsonc"));
-  assert(opencodeConfig.mcp["other-wiki-kit"], "existing OpenCode MCP server was not preserved");
-  assert(opencodeConfig.mcp["wiki-manager"], "wiki-manager OpenCode MCP server was not merged");
-  assert(opencodeConfig.instructions.includes("OTHER.md"), "existing OpenCode instructions were not preserved");
-  assert(opencodeConfig.instructions.includes("AGENTS.md"), "AGENTS.md instruction was not merged");
-  const opencodeText = fs.readFileSync(path.join(targetRoot, "opencode.jsonc"), "utf8");
-  assert(opencodeText.includes("// Existing wiki-kit config"), "OpenCode JSONC comment was not preserved");
-
-  const vscodeSettingsText = fs.readFileSync(path.join(targetRoot, ".vscode", "settings.json"), "utf8");
-  const vscodeSettings = readJson(path.join(targetRoot, ".vscode", "settings.json"));
-  assert(vscodeSettings["editor.wordWrap"] === "on", "unrelated VS Code setting was overwritten");
-  assert(vscodeSettingsText.includes("// User-owned setting"), "VS Code settings comment was not preserved");
-
-  const codexConfig = fs.readFileSync(path.join(targetRoot, ".codex", "config.toml"), "utf8");
-  assert(codexConfig.includes("[mcp_servers.other-wiki-kit]"), "existing Codex MCP server was not preserved");
-  assert(codexConfig.includes("[mcp_servers.wiki-manager]"), "wiki-manager Codex MCP server was not merged");
-
-  assert(agentsPolicy.includes("Local colliding Knowledge Scope content."), "local AGENTS instructions were overwritten");
-  assert(fs.readFileSync(path.join(targetRoot, agentsDir, "skills", "custom", "SKILL.md"), "utf8") === "# Custom\n", "custom skill was overwritten");
-}
-
-function assertLegacyAgentsPolicyMigrated(targetRoot) {
-  const agentsPolicy = fs.readFileSync(path.join(targetRoot, "AGENTS.md"), "utf8");
-  const begin = "<!-- BEGIN WIKI-KIT MANAGED WIKI POLICY -->";
-  const end = "<!-- END WIKI-KIT MANAGED WIKI POLICY -->";
-  assert(agentsPolicy.split(begin).length - 1 === 1, "legacy policy migration did not produce one managed block");
-  assert(agentsPolicy.split(end).length - 1 === 1, "legacy policy migration did not close one managed block");
-  assert(agentsPolicy.indexOf(begin) < agentsPolicy.indexOf(end), "managed policy markers are out of order");
-  const expected = fs.readFileSync(path.join(ROOT, "templates", "root", "AGENTS.md"), "utf8").trim();
-  assert(agentsPolicy.includes(expected), "legacy migration did not install the current policy");
-  assert(agentsPolicy.includes("# Existing local instructions") && agentsPolicy.includes("# More local instructions"), "legacy migration overwrote local instructions");
-}
-
 function verifyContracts() {
   assert(
     PACKAGE_METADATA.version === COMPATIBILITY.wikiKitVersion,
@@ -415,380 +239,6 @@ function verifyContracts() {
   assertCompatibilityClassification();
   assertReleaseWorkflowImageRepository();
   assertRepositoryUniqueResourceNames();
-}
-
-function verifyDefaultInstall() {
-  prepareScratch(DEFAULT_SMOKE_ROOT);
-  run(process.execPath, [path.join(ROOT, "bin", "wiki-kit.js"), "install", DEFAULT_SMOKE_ROOT, "--force"]);
-  assertInstall(DEFAULT_SMOKE_ROOT, ".agents");
-  assert(!fs.existsSync(path.join(DEFAULT_SMOKE_ROOT, ".claude", "settings.local.json")), "fresh install must not create Claude local settings");
-  const defaultStatus = run(process.execPath, [path.join(ROOT, "bin", "wiki-kit.js"), "status", DEFAULT_SMOKE_ROOT]);
-  assert(defaultStatus.stdout.includes(`Configured image: ${DEFAULT_IMAGE}`), "status did not report pinned image");
-  assert(defaultStatus.stdout.includes("Image configuration: current"), "status did not report current image configuration");
-  const fakeDockerDir = path.join(ARTIFACTS_ROOT, "fake-docker-cli");
-  fs.mkdirSync(fakeDockerDir, { recursive: true });
-  const fakeDockerPath = path.join(fakeDockerDir, "fake-docker.js");
-  fs.writeFileSync(
-    fakeDockerPath,
-    'if (process.argv[2] === "--version") { console.log("Docker version fake"); process.exit(0); } process.exit(1);\n',
-    "utf8"
-  );
-  expectFailure(
-    process.execPath,
-    [path.join(ROOT, "bin", "wiki-kit.js"), "doctor", DEFAULT_SMOKE_ROOT, "--live"],
-    "[fail] Docker daemon is reachable",
-    {
-      env: {
-        ...process.env,
-        WIKI_KIT_DOCKER_COMMAND: process.execPath,
-        WIKI_KIT_DOCKER_PREFIX_ARGS: JSON.stringify([fakeDockerPath]),
-      },
-    }
-  );
-  for (const invalidAgentsDir of [".", "..", "nested/agents", "nested\\agents", "C:agents", "CON", "agents."]) {
-    expectFailure(
-      process.execPath,
-      [path.join(ROOT, "bin", "wiki-kit.js"), "install", DEFAULT_SMOKE_ROOT, "--agents-dir", invalidAgentsDir],
-      "agents dir must be a portable direct-child directory name"
-    );
-  }
-  run(process.execPath, [path.join(ROOT, "bin", "wiki-kit.js"), "update", DEFAULT_SMOKE_ROOT]);
-  verifyNativeSkillRefresh(DEFAULT_SMOKE_ROOT, ".agents");
-}
-
-function verifyMergedInstall() {
-  const mergeRoot = path.join(ARTIFACTS_ROOT, "verify-smoke-merge");
-  prepareScratch(mergeRoot);
-  fs.mkdirSync(path.join(mergeRoot, ".agents", "skills", "custom"), { recursive: true });
-  fs.writeFileSync(path.join(mergeRoot, ".agents", "skills", "custom", "SKILL.md"), "# Custom\n", "utf8");
-  fs.mkdirSync(path.join(mergeRoot, ".vscode"), { recursive: true });
-  fs.mkdirSync(path.join(mergeRoot, ".claude", "skills", "custom"), { recursive: true });
-  fs.writeFileSync(path.join(mergeRoot, ".claude", "skills", "custom", "SKILL.md"), "# Custom Claude\n", "utf8");
-  fs.writeFileSync(
-    path.join(mergeRoot, "CLAUDE.md"),
-    "# Existing Claude instructions\r\n\r\n## Knowledge Scope\r\n\r\nLocal Claude Knowledge Scope content.\r\n\r\n# More Claude instructions\r\n",
-    "utf8"
-  );
-  fs.writeFileSync(
-    path.join(mergeRoot, ".mcp.json"),
-    `${JSON.stringify({
-      userOwned: "keep",
-      mcpServers: {
-        "other-wiki-kit": { command: "node", args: ["other.js"] },
-        "wiki-manager": { command: "outdated", args: ["old-runner.js"] },
-      },
-    }, null, 2)}\n`,
-    "utf8"
-  );
-  fs.mkdirSync(path.join(mergeRoot, ".codex"), { recursive: true });
-  fs.writeFileSync(
-    path.join(mergeRoot, "AGENTS.md"),
-    "# Existing repository instructions\n\n## Knowledge Scope\n\nLocal colliding Knowledge Scope content.\n",
-    "utf8"
-  );
-  fs.writeFileSync(
-    path.join(mergeRoot, ".vscode", "mcp.json"),
-    '{\n  "servers": {\n    // Keep this user server\n    "other-wiki-kit": { "command": "node", "args": ["other.js"] },\n    "wiki-manager": { "command": "node", "args": ["${workspaceFolder}/.agents/run-wiki-manager.mcp.js"] },\n  },\n}\n',
-    "utf8"
-  );
-  fs.writeFileSync(
-    path.join(mergeRoot, ".vscode", "settings.json"),
-    '{\n  // User-owned setting\n  "editor.wordWrap": "on",\n  "chat.mcp.autostart": "never",\n}\n',
-    "utf8"
-  );
-  fs.writeFileSync(
-    path.join(mergeRoot, ".claude", "settings.local.json"),
-    `${JSON.stringify({
-      mcpServers: {
-        "other-wiki-kit": { command: "node", args: ["other.js"] },
-        "wiki-manager": { command: "legacy-user-command", args: ["do-not-migrate.js"] },
-      },
-      permissions: { allow: ["Bash(node user-script.js)"] },
-      hooks: {
-        Stop: [{ matcher: "*", hooks: [
-          { type: "command", command: "node .agents/scripts/auto-capture.js" },
-          { type: "command", command: "node user-hook.js" },
-        ] }],
-      },
-    }, null, 2)}\n`,
-    "utf8"
-  );
-  fs.writeFileSync(
-    path.join(mergeRoot, "opencode.jsonc"),
-    '{\n  // Existing wiki-kit config\n  "mcp": {\n    "other-wiki-kit": { "type": "local", "command": ["node", "other.js"] },\n  },\n  "instructions": ["OTHER.md"],\n}\n',
-    "utf8"
-  );
-  fs.writeFileSync(
-    path.join(mergeRoot, ".codex", "config.toml"),
-    '[mcp_servers.other-wiki-kit]\ncommand = "node"\nargs = ["other.js"]\n',
-    "utf8"
-  );
-  fs.writeFileSync(path.join(mergeRoot, ".gitattributes"), "*.png binary\r\n", "utf8");
-  const localSettingsPath = path.join(mergeRoot, ".claude", "settings.local.json");
-  // Deliberate CRLF, indentation and legacy wiki-manager hooks/configuration: none may be migrated.
-  fs.writeFileSync(localSettingsPath, fs.readFileSync(localSettingsPath, "utf8").replace(/\n/g, "\r\n"), "utf8");
-  const originalLocalSettings = fs.readFileSync(localSettingsPath);
-  run(process.execPath, [path.join(ROOT, "bin", "wiki-kit.js"), "install", mergeRoot]);
-  assert(fs.readFileSync(localSettingsPath).equals(originalLocalSettings), "install changed existing Claude local settings bytes");
-  assertInstall(mergeRoot, ".agents");
-  assertMergedInstall(mergeRoot, ".agents");
-  const idempotentFiles = [
-    "AGENTS.md",
-    "CLAUDE.md",
-    ".mcp.json",
-    ".claude/skills/wiki/SKILL.md",
-    ".claude/skills/wiki/references/authoring.md",
-    ".claude/skills/wiki/references/recovery.md",
-    ".vscode/mcp.json",
-    ".vscode/settings.json",
-    ".claude/settings.local.json",
-    "opencode.jsonc",
-    ".codex/config.toml",
-    ".gitattributes",
-  ];
-  const firstMerge = new Map(
-    idempotentFiles.map((file) => [file, fs.readFileSync(path.join(mergeRoot, file), "utf8")])
-  );
-  run(process.execPath, [path.join(ROOT, "bin", "wiki-kit.js"), "update", mergeRoot, "--force"]);
-  for (const file of idempotentFiles) {
-    assert(
-      fs.readFileSync(path.join(mergeRoot, file), "utf8") === firstMerge.get(file),
-      `repeated forced update was not idempotent for ${file}`
-    );
-  }
-  assert(fs.readFileSync(localSettingsPath).equals(originalLocalSettings), "forced update changed existing Claude local settings bytes");
-  run(process.execPath, [path.join(ROOT, "bin", "wiki-kit.js"), "update", mergeRoot]);
-  for (const file of idempotentFiles) {
-    assert(fs.readFileSync(path.join(mergeRoot, file), "utf8") === firstMerge.get(file), `repeated unforced update was not idempotent for ${file}`);
-  }
-  assertMergedInstall(mergeRoot, ".agents");
-  const gitattributes = fs.readFileSync(path.join(mergeRoot, ".gitattributes"), "utf8");
-  assert(gitattributes.startsWith("*.png binary\r\n"), "user .gitattributes rules or line endings were not preserved");
-  assert(gitattributes.includes("wiki/**/*.md text eol=lf\r\n"), "managed wiki line-ending rule was not merged into .gitattributes");
-  assert(gitattributes.split("# BEGIN WIKI-KIT MANAGED LINE ENDINGS").length === 2, ".gitattributes managed block was duplicated");
-  const mergedStatus = run(process.execPath, [path.join(ROOT, "bin", "wiki-kit.js"), "status", mergeRoot]);
-  assert(
-    mergedStatus.stdout.includes("MCP configs: 5 current, 0 changed, 0 missing, 0 invalid"),
-    "merged MCP configs with unrelated servers were not reported current"
-  );
-  assert(
-    mergedStatus.stdout.includes("MCP configs with unrelated user servers"),
-    "status did not distinguish unrelated user MCP additions"
-  );
-
-  const legacyVscode = readJson(path.join(mergeRoot, ".vscode", "mcp.json"));
-  legacyVscode.servers["wiki-manager"] = {
-    command: "node",
-    args: [".agents/run-wiki-manager.mcp.js"],
-  };
-  fs.writeFileSync(
-    path.join(mergeRoot, ".vscode", "mcp.json"),
-    `${JSON.stringify(legacyVscode, null, 2)}\n`,
-    "utf8"
-  );
-  const legacyVscodeStatus = run(
-    process.execPath,
-    [path.join(ROOT, "bin", "wiki-kit.js"), "status", mergeRoot]
-  );
-  assert(
-    legacyVscodeStatus.stdout.includes("wiki-manager entry does not match the managed VS Code configuration"),
-    "status did not identify the legacy VS Code MCP format"
-  );
-  run(process.execPath, [path.join(ROOT, "bin", "wiki-kit.js"), "update", mergeRoot]);
-  assertMergedInstall(mergeRoot, ".agents");
-}
-
-function verifyNativeSkillRefresh(targetRoot, agentsDir) {
-  for (const relativePath of ["SKILL.md", "references/authoring.md", "references/recovery.md"]) {
-    fs.writeFileSync(path.join(targetRoot, ".claude", "skills", "wiki", relativePath), "stale native skill\n", "utf8");
-    fs.writeFileSync(path.join(targetRoot, agentsDir, "skills", "wiki", relativePath), "stale canonical copy\n", "utf8");
-  }
-  run(process.execPath, [path.join(ROOT, "bin", "wiki-kit.js"), "update", targetRoot]);
-  assertDeliveredSurface(targetRoot, agentsDir);
-}
-
-function verifySkipRoot() {
-  const skipRoot = path.join(ARTIFACTS_ROOT, "verify-smoke-skip-root");
-  prepareScratch(skipRoot);
-  run(process.execPath, [path.join(ROOT, "bin", "wiki-kit.js"), "install", skipRoot, "--skip-root"]);
-  for (const relativePath of ["CLAUDE.md", ".mcp.json", ".claude"]) {
-    assert(!fs.existsSync(path.join(skipRoot, relativePath)), `--skip-root created Claude asset: ${relativePath}`);
-  }
-  fs.mkdirSync(path.join(skipRoot, ".claude", "skills", "wiki"), { recursive: true });
-  const userFiles = ["CLAUDE.md", ".mcp.json", ".claude/settings.local.json", ".claude/skills/wiki/SKILL.md"];
-  for (const relativePath of userFiles) fs.writeFileSync(path.join(skipRoot, relativePath), `user-owned ${relativePath}\r\n`, "utf8");
-  const originals = userFiles.map(relativePath => fs.readFileSync(path.join(skipRoot, relativePath)));
-  run(process.execPath, [path.join(ROOT, "bin", "wiki-kit.js"), "update", skipRoot, "--skip-root", "--force"]);
-  userFiles.forEach((relativePath, index) => {
-    assert(fs.readFileSync(path.join(skipRoot, relativePath)).equals(originals[index]), `--skip-root changed Claude asset: ${relativePath}`);
-  });
-  assert(!fs.existsSync(path.join(skipRoot, ".claude", "skills", "wiki", "references")), "--skip-root created native skill references");
-}
-
-function verifyDiagnostics() {
-  const decoyRoot = path.join(ARTIFACTS_ROOT, "verify-smoke-mcp-decoy");
-  prepareScratch(decoyRoot);
-  run(process.execPath, [path.join(ROOT, "bin", "wiki-kit.js"), "install", decoyRoot]);
-  const decoyVscode = readJson(path.join(decoyRoot, ".vscode", "mcp.json"));
-  delete decoyVscode.servers["wiki-manager"];
-  decoyVscode.servers["unrelated-runner"] = {
-    command: "node",
-    args: [".agents/run-wiki-manager.mcp.js"],
-  };
-  fs.writeFileSync(
-    path.join(decoyRoot, ".vscode", "mcp.json"),
-    `${JSON.stringify(decoyVscode, null, 2)}\n`,
-    "utf8"
-  );
-  const decoyStatus = run(process.execPath, [path.join(ROOT, "bin", "wiki-kit.js"), "status", decoyRoot]);
-  assert(
-    decoyStatus.stdout.includes(".vscode/mcp.json: wiki-manager entry is missing"),
-    "an unrelated JS runner incorrectly satisfied wiki-manager validation"
-  );
-  expectFailure(
-    process.execPath,
-    [path.join(ROOT, "bin", "wiki-kit.js"), "doctor", decoyRoot],
-    "[fail] managed wiki-manager entries are current"
-  );
-
-  run(process.execPath, [path.join(ROOT, "bin", "wiki-kit.js"), "update", decoyRoot]);
-  const ignoredSettingsPath = path.join(decoyRoot, ".claude", "settings.local.json");
-  fs.writeFileSync(ignoredSettingsPath, "{ invalid local user settings\r\n", "utf8");
-  run(process.execPath, [path.join(ROOT, "bin", "wiki-kit.js"), "update", decoyRoot]);
-  assert(fs.readFileSync(ignoredSettingsPath, "utf8") === "{ invalid local user settings\r\n", "invalid user local settings were changed");
-  assertInstall(decoyRoot, ".agents");
-  const claudeMcpPath = path.join(decoyRoot, ".mcp.json");
-  const claudeMcp = readJson(claudeMcpPath);
-  delete claudeMcp.mcpServers["wiki-manager"];
-  fs.writeFileSync(claudeMcpPath, JSON.stringify(claudeMcp), "utf8");
-  const missingClaudeStatus = run(process.execPath, [path.join(ROOT, "bin", "wiki-kit.js"), "status", decoyRoot]);
-  assert(missingClaudeStatus.stdout.includes(".mcp.json: wiki-manager entry is missing"), "status did not diagnose missing root Claude MCP entry");
-  fs.writeFileSync(claudeMcpPath, "{ invalid root MCP\r\n", "utf8");
-  const invalidMcp = fs.readFileSync(claudeMcpPath);
-  const invalidStatus = run(process.execPath, [path.join(ROOT, "bin", "wiki-kit.js"), "status", decoyRoot]);
-  assert(
-    invalidStatus.stdout.includes(".mcp.json: unreadable or invalid"),
-    "status did not distinguish an unreadable root Claude MCP config"
-  );
-  assert(!invalidStatus.stdout.includes(".claude/settings.local.json"), "diagnostics still treat local Claude settings as managed MCP config");
-  for (const command of ["install", "update"]) {
-    expectFailure(process.execPath, [path.join(ROOT, "bin", "wiki-kit.js"), command, decoyRoot, "--force"], "wiki-kit:");
-    assert(fs.readFileSync(claudeMcpPath).equals(invalidMcp), `${command} overwrote malformed root Claude MCP config`);
-  }
-  expectFailure(process.execPath, [path.join(ROOT, "bin", "wiki-kit.js"), "doctor", decoyRoot], "[fail] managed wiki-manager entries are current");
-}
-
-function verifyLegacyPolicy() {
-  const legacyAgentsRoot = path.join(ARTIFACTS_ROOT, "verify-smoke-legacy-agents");
-  prepareScratch(legacyAgentsRoot);
-  const legacyPolicy = fs.readFileSync(path.join(ROOT, "templates", "root", "AGENTS.md"), "utf8");
-  fs.writeFileSync(
-    path.join(legacyAgentsRoot, "AGENTS.md"),
-    `# Existing local instructions\n\n${legacyPolicy
-      .replace("<!-- BEGIN WIKI-KIT MANAGED WIKI POLICY -->\n", "")
-      .replace("\n<!-- END WIKI-KIT MANAGED WIKI POLICY -->", "")
-      .trim()}\n\n## Knowledge Scope\n\nLocal legacy collision.\n\n# More local instructions\n`,
-    "utf8"
-  );
-  run(process.execPath, [path.join(ROOT, "bin", "wiki-kit.js"), "install", legacyAgentsRoot]);
-  assertInstall(legacyAgentsRoot, ".agents");
-  assertLegacyAgentsPolicyMigrated(legacyAgentsRoot);
-
-  const unmarkedClaudePolicy = [
-    "# Existing Claude instructions",
-    "",
-    "## Knowledge Governance",
-    "",
-    "This repository uses `$wiki` as the governed project knowledge workflow.",
-    "",
-    "User-owned instruction inside a legacy-looking policy must survive.",
-    "",
-    "Keep responses concise by default: changed files, verification, and decision-changing context.",
-    "",
-    "# More Claude instructions",
-  ].join("\n");
-  const claudePath = path.join(legacyAgentsRoot, "CLAUDE.md");
-  fs.writeFileSync(claudePath, `${unmarkedClaudePolicy}\n`, "utf8");
-  run(process.execPath, [path.join(ROOT, "bin", "wiki-kit.js"), "update", legacyAgentsRoot]);
-  assert(fs.readFileSync(claudePath, "utf8").includes(unmarkedClaudePolicy), "CLAUDE merge incorrectly migrated an unmarked user policy matching legacy AGENTS signatures");
-  assertInstall(legacyAgentsRoot, ".agents");
-}
-
-function verifyCustomInstall() {
-  prepareScratch(CUSTOM_SMOKE_ROOT);
-  run(process.execPath, [
-    path.join(ROOT, "bin", "wiki-kit.js"),
-    "install",
-    CUSTOM_SMOKE_ROOT,
-    "--agents-dir",
-    "wiki-kit-agent",
-    "--force",
-  ]);
-  assertInstall(CUSTOM_SMOKE_ROOT, "wiki-kit-agent");
-  verifyNativeSkillRefresh(CUSTOM_SMOKE_ROOT, "wiki-kit-agent");
-  const { findAgentsRoot } = require(path.join(ROOT, "packages", "dsh-local-rag-wiki", "workspace-runner.cjs"));
-  assert(findAgentsRoot(CUSTOM_SMOKE_ROOT) === path.join(CUSTOM_SMOKE_ROOT, "wiki-kit-agent"), "workspace runner did not discover the custom installation");
-  const customStatus = run(process.execPath, [path.join(ROOT, "bin", "wiki-kit.js"), "status", CUSTOM_SMOKE_ROOT]);
-  assert(customStatus.stdout.includes("Agents dir: wiki-kit-agent"), "status did not discover custom agents dir");
-
-  run(process.execPath, [path.join(ROOT, "bin", "wiki-kit.js"), "update", CUSTOM_SMOKE_ROOT]);
-  assertInstall(CUSTOM_SMOKE_ROOT, "wiki-kit-agent");
-  assert(
-    !fs.existsSync(path.join(CUSTOM_SMOKE_ROOT, ".agents")),
-    "direct custom update without --agents-dir created a second default installation"
-  );
-
-  const wrapperName = process.platform === "win32" ? "update-wiki-kit.cmd" : "update-wiki-kit.sh";
-  const wrapperPath = path.join(CUSTOM_SMOKE_ROOT, "wiki-kit-agent", wrapperName);
-  const wrapperCommand = process.platform === "win32" ? "cmd.exe" : "sh";
-  const wrapperArgs = process.platform === "win32" ? ["/d", "/c", wrapperPath] : [wrapperPath];
-  const wrapperMarkerPath = path.join(CUSTOM_SMOKE_ROOT, "wiki-kit-agent", ".wiki-kit-install.json");
-  const wrapperMarker = readJson(wrapperMarkerPath);
-  wrapperMarker.package = ROOT;
-  fs.writeFileSync(wrapperMarkerPath, `${JSON.stringify(wrapperMarker, null, 2)}\n`, "utf8");
-  // Docker provisioning is skipped globally (WIKI_KIT_SKIP_DOCKER), so this only
-  // verifies that the wrapper updates the custom installation in place.
-  run(wrapperCommand, wrapperArgs, { cwd: CUSTOM_SMOKE_ROOT });
-  assertInstall(CUSTOM_SMOKE_ROOT, "wiki-kit-agent");
-  assert(
-    !fs.existsSync(path.join(CUSTOM_SMOKE_ROOT, ".agents")),
-    "custom update wrapper created a second default installation"
-  );
-}
-
-function verifyDockerProvisioning() {
-  const root = path.join(ARTIFACTS_ROOT, "verify-smoke-docker-provisioning");
-  prepareScratch(root);
-  const cli = path.join(ROOT, "bin", "wiki-kit.js");
-
-  const skipped = run(process.execPath, [cli, "install", root, "--skip-docker"]);
-  assert(skipped.stdout.includes("Skipped Docker setup"), "--skip-docker did not skip Docker provisioning");
-
-  // An unreachable Docker daemon must never fail an install: files are already usable.
-  const unreachableHost = process.platform === "win32"
-    ? "npipe:////./pipe/wiki-kit-docker-unavailable"
-    : "unix:///tmp/wiki-kit-docker-unavailable.sock";
-  const unreachable = run(process.execPath, [cli, "update", root], {
-    env: { ...process.env, WIKI_KIT_SKIP_DOCKER: "", DOCKER_HOST: unreachableHost },
-  });
-  assert(
-    unreachable.stderr.includes("Docker is not reachable") && unreachable.stderr.includes("wiki-kit start ."),
-    "install did not warn with recovery steps when Docker is unreachable"
-  );
-}
-
-function verifyAmbiguousInstall() {
-  const ambiguousRoot = path.join(ARTIFACTS_ROOT, "verify-smoke-ambiguous");
-  prepareScratch(ambiguousRoot);
-  for (const agentsDir of ["agents-one", "agents-two"]) {
-    fs.mkdirSync(path.join(ambiguousRoot, agentsDir), { recursive: true });
-    fs.writeFileSync(path.join(ambiguousRoot, agentsDir, ".wiki-kit-install.json"), "{}\n", "utf8");
-  }
-  expectFailure(
-    process.execPath,
-    [path.join(ROOT, "bin", "wiki-kit.js"), "update", ambiguousRoot],
-    "Multiple wiki-kit installations found (agents-one, agents-two)"
-  );
 }
 
 function verifyClaudeSettingsMerge() {
@@ -825,7 +275,7 @@ function verifyClaudeSettingsMerge() {
 }
 
 function verifyManifestMatchesService() {
-  const manifest = require(path.join(ROOT, "templates", "root", ".agents", "wiki-manager-manifest.js"));
+  const manifest = require(path.join(ROOT, "runtime", "wiki-manager-manifest.js"));
   const app = fs.readFileSync(path.join(ROOT, "kb-service", "src", "kb_service", "app.py"), "utf8");
   const serviceTools = new Map();
   const pattern = /@mcp\.tool\(\)\s+(?:async\s+)?def (\w+)\(([\s\S]*?)\)(?:\s*->[^:]+)?:\n/g;
@@ -867,12 +317,327 @@ function verifyManifestMatchesService() {
   }
 }
 
-// The installed runner must answer a host's handshake even while Docker is
-// unreachable (a cold start), and report the problem on the first tool call.
-function verifyRunnerAnswersWithoutDocker() {
-  const root = path.join(ARTIFACTS_ROOT, "verify-smoke-lazy-runner");
+function verifyDockerProvisioning() {
+  const root = path.join(ARTIFACTS_ROOT, "verify-smoke-docker-provisioning");
   prepareScratch(root);
-  run(process.execPath, [path.join(ROOT, "bin", "wiki-kit.js"), "install", root, "--skip-docker"]);
+  const cli = path.join(ROOT, "bin", "wiki-kit.js");
+
+  const skipped = run(process.execPath, [cli, "install", root, "--skip-docker"]);
+  assert(skipped.stdout.includes("Skipped Docker setup"), "--skip-docker did not skip Docker provisioning");
+
+  // An unreachable Docker daemon must never fail an install: files are already usable.
+  const unreachableHost = process.platform === "win32"
+    ? "npipe:////./pipe/wiki-kit-docker-unavailable"
+    : "unix:///tmp/wiki-kit-docker-unavailable.sock";
+  const unreachable = run(process.execPath, [cli, "update", root], {
+    env: { ...process.env, WIKI_KIT_SKIP_DOCKER: "", DOCKER_HOST: unreachableHost },
+  });
+  assert(
+    unreachable.stderr.includes("Docker is not reachable") && unreachable.stderr.includes("wiki-kit start ."),
+    "install did not warn with recovery steps when Docker is unreachable"
+  );
+}
+
+const CLI = path.join(ROOT, "bin", "wiki-kit.js");
+const MANAGED_BEGIN = "<!-- BEGIN WIKI-KIT MANAGED WIKI POLICY -->";
+const MANAGED_END = "<!-- END WIKI-KIT MANAGED WIKI POLICY -->";
+const EXPECTED_ARGS = ["-y", `${PACKAGE_METADATA.name}@${PACKAGE_METADATA.version}`, "mcp"];
+const SKILL_FILES = ["SKILL.md", "references/authoring.md", "references/recovery.md"];
+
+function wiki(args, options) {
+  return run(process.execPath, [CLI, ...args], options);
+}
+
+function assertSkills(root) {
+  for (const dir of [".agents/skills/wiki", ".claude/skills/wiki"]) {
+    for (const file of SKILL_FILES) {
+      const delivered = fs.readFileSync(path.join(root, dir, file));
+      assert(delivered.equals(fs.readFileSync(path.join(ROOT, "skills", "wiki", file))), `${dir}/${file} differs from the packaged skill`);
+    }
+  }
+  const skill = fs.readFileSync(path.join(root, ".agents/skills/wiki/SKILL.md"), "utf8");
+  const meta = YAML.parse(skill.match(/^---\r?\n([\s\S]*?)\r?\n---/)[1]);
+  assert(meta.name === "wiki" && meta.description?.trim(), "wiki skill routing metadata is invalid");
+  for (const match of skill.matchAll(/\[[^\]]+\]\(([^)]+\.md)(?:#[^)]*)?\)/g)) {
+    assert(fs.existsSync(path.join(root, ".agents/skills/wiki", match[1])), `wiki skill references missing file: ${match[1]}`);
+  }
+}
+
+function assertEntries(root) {
+  const claude = readJson(path.join(root, ".mcp.json")).mcpServers["wiki-manager"];
+  assert(claude.command === "npx" && JSON.stringify(claude.args) === JSON.stringify(EXPECTED_ARGS), ".mcp.json wiki-manager entry is not the npx launcher");
+  const vscode = readJson(path.join(root, ".vscode", "mcp.json")).servers["wiki-manager"];
+  assert(vscode.type === "stdio" && vscode.command === "npx" && JSON.stringify(vscode.args) === JSON.stringify(EXPECTED_ARGS), ".vscode/mcp.json entry is not the npx launcher");
+  assert(vscode.cwd === "${workspaceFolder}", "VS Code entry must set cwd to the workspace");
+  assert(readJson(path.join(root, ".claude", "settings.json")).env?.MCP_TIMEOUT === "150000", "Claude Code MCP_TIMEOUT was not set");
+}
+
+function assertNoLegacy(root) {
+  for (const file of [
+    ".agents/run-wiki-manager.mcp.js", ".agents/wiki-manager-contract.js", ".agents/wiki-manager-manifest.js",
+    ".agents/.wiki-kit-install.json", ".agents/update-wiki-kit.cmd", ".agents/update-wiki-kit.sh",
+    ".agents/package.json", ".dsh/.dsh-mcp-client.js", ".dsh/mcp.servers.yml",
+  ]) assert(!fs.existsSync(path.join(root, file)), `legacy file remains: ${file}`);
+}
+
+function verifyFreshInstall() {
+  const root = path.join(ARTIFACTS_ROOT, "verify-smoke-default");
+  prepareScratch(root);
+  const output = wiki(["install", root]).stdout;
+  assert(output.includes("Skipped Docker setup"), "install did not honour WIKI_KIT_SKIP_DOCKER");
+  assertSkills(root);
+  assertEntries(root);
+  assertNoLegacy(root);
+  for (const absent of ["AGENTS.md", "CLAUDE.md", ".gitattributes", "wiki", ".dsh", "opencode.jsonc", ".codex"]) {
+    assert(!fs.existsSync(path.join(root, absent)), `a fresh install must not create ${absent}`);
+  }
+  assert(!fs.existsSync(path.join(root, ".claude", "settings.local.json")), "fresh install must not create Claude local settings");
+  const status = wiki(["status", root]).stdout;
+  assert(status.includes(`Package: ${PACKAGE_METADATA.name}@${PACKAGE_METADATA.version}`), "status did not report the package");
+  assert(status.includes(`Configured image: ${DEFAULT_IMAGE}`), "status did not report the pinned image");
+  assert(status.includes("MCP configs: 2 current, 0 changed, 0 missing, 0 invalid"), `status did not report current MCP configs: ${status}`);
+  assert(status.includes("Older-version files: none"), "status reported older-version files on a fresh install");
+
+  // Accepted for old update wrappers.
+  wiki(["update", root, "--force", "--agents-dir", ".agents"]);
+  assertSkills(root);
+  const first = fs.readFileSync(path.join(root, ".mcp.json"), "utf8");
+  wiki(["update", root]);
+  assert(fs.readFileSync(path.join(root, ".mcp.json"), "utf8") === first, "repeated update was not idempotent");
+  expectFailure(process.execPath, [CLI, "install", root, "--nope"], "Unknown option: --nope");
+
+  const fakeDockerPath = path.join(ARTIFACTS_ROOT, "fake-docker-cli", "docker.js");
+  fs.mkdirSync(path.dirname(fakeDockerPath), { recursive: true });
+  fs.writeFileSync(
+    fakeDockerPath,
+    'if (process.argv[2] === "--version") { console.log("Docker version fake"); process.exit(0); } process.exit(1);\n',
+    "utf8"
+  );
+  expectFailure(
+    process.execPath,
+    [CLI, "doctor", root, "--live"],
+    "[fail] Docker daemon is reachable",
+    {
+      env: {
+        ...process.env,
+        WIKI_KIT_DOCKER_COMMAND: process.execPath,
+        WIKI_KIT_DOCKER_PREFIX_ARGS: JSON.stringify([fakeDockerPath]),
+      },
+    }
+  );
+}
+
+function verifyMergedInstall() {
+  const root = path.join(ARTIFACTS_ROOT, "verify-smoke-merge");
+  prepareScratch(root);
+  fs.mkdirSync(path.join(root, ".agents", "skills", "custom"), { recursive: true });
+  fs.writeFileSync(path.join(root, ".agents", "skills", "custom", "SKILL.md"), "# Custom\n", "utf8");
+  fs.mkdirSync(path.join(root, ".claude", "skills", "custom"), { recursive: true });
+  fs.writeFileSync(path.join(root, ".claude", "skills", "custom", "SKILL.md"), "# Custom Claude\n", "utf8");
+  fs.mkdirSync(path.join(root, ".vscode"), { recursive: true });
+  fs.mkdirSync(path.join(root, ".codex"), { recursive: true });
+  const userAgents = "# Existing repository instructions\n\n## Knowledge Scope\n\nLocal colliding Knowledge Scope content.\n";
+  const userClaude = "# Existing Claude instructions\r\n\r\nLocal Claude content.\r\n";
+  fs.writeFileSync(path.join(root, "AGENTS.md"), userAgents, "utf8");
+  fs.writeFileSync(path.join(root, "CLAUDE.md"), userClaude, "utf8");
+  fs.writeFileSync(
+    path.join(root, ".mcp.json"),
+    `${JSON.stringify({
+      userOwned: "keep",
+      mcpServers: {
+        "other-wiki-kit": { command: "node", args: ["other.js"] },
+        "wiki-manager": { command: "outdated", args: ["old-runner.js"] },
+      },
+    }, null, 2)}\n`,
+    "utf8"
+  );
+  fs.writeFileSync(
+    path.join(root, ".vscode", "mcp.json"),
+    '{\n  "servers": {\n    // Keep this user server\n    "other-wiki-kit": { "command": "node", "args": ["other.js"] },\n    "wiki-manager": { "command": "node", "args": ["${workspaceFolder}/.agents/run-wiki-manager.mcp.js"] },\n  },\n}\n',
+    "utf8"
+  );
+  fs.writeFileSync(
+    path.join(root, ".vscode", "settings.json"),
+    '{\n  // User-owned setting\n  "editor.wordWrap": "on",\n  "chat.mcp.autostart": "never",\n}\n',
+    "utf8"
+  );
+  fs.writeFileSync(
+    path.join(root, "opencode.jsonc"),
+    '{\n  // Existing config\n  "mcp": {\n    "other-wiki-kit": { "type": "local", "command": ["node", "other.js"] },\n    "wiki-manager": { "type": "local", "command": ["node", ".agents/run-wiki-manager.mcp.js"] },\n  },\n  "instructions": ["OTHER.md", "AGENTS.md"],\n}\n',
+    "utf8"
+  );
+  fs.writeFileSync(
+    path.join(root, ".codex", "config.toml"),
+    '[mcp_servers.other-wiki-kit]\ncommand = "node"\nargs = ["other.js"]\n\n[mcp_servers.wiki-manager]\ncommand = "node"\nargs = [".agents/run-wiki-manager.mcp.js"]\n',
+    "utf8"
+  );
+  const localSettings = path.join(root, ".claude", "settings.local.json");
+  fs.writeFileSync(localSettings, `${JSON.stringify({ permissions: { allow: ["Bash(node user-script.js)"] } }, null, 2)}\n`, "utf8");
+  const originalLocal = fs.readFileSync(localSettings);
+
+  wiki(["install", root]);
+  assertSkills(root);
+  assertEntries(root);
+  const mcp = readJson(path.join(root, ".mcp.json"));
+  assert(mcp.userOwned === "keep" && mcp.mcpServers["other-wiki-kit"]?.args?.[0] === "other.js", "unrelated .mcp.json content was not preserved");
+  const vscodeText = fs.readFileSync(path.join(root, ".vscode", "mcp.json"), "utf8");
+  assert(vscodeText.includes("// Keep this user server") && readJson(path.join(root, ".vscode", "mcp.json")).servers["other-wiki-kit"], "VS Code user server or comment was lost");
+  const settingsText = fs.readFileSync(path.join(root, ".vscode", "settings.json"), "utf8");
+  assert(settingsText.includes("// User-owned setting") && readJson(path.join(root, ".vscode", "settings.json"))["editor.wordWrap"] === "on", "VS Code user settings were not preserved");
+  const opencode = readJson(path.join(root, "opencode.jsonc"));
+  assert(opencode.mcp["other-wiki-kit"], "existing opencode server was not preserved");
+  assert(JSON.stringify(opencode.mcp["wiki-manager"].command) === JSON.stringify(["npx", ...EXPECTED_ARGS]), "existing opencode entry was not refreshed");
+  assert(JSON.stringify(opencode.instructions) === JSON.stringify(["OTHER.md"]), "opencode AGENTS.md instruction was not retired beside user entries");
+  assert(fs.readFileSync(path.join(root, "opencode.jsonc"), "utf8").includes("// Existing config"), "opencode comment was lost");
+  const codex = fs.readFileSync(path.join(root, ".codex", "config.toml"), "utf8");
+  assert(codex.includes("[mcp_servers.other-wiki-kit]") && codex.includes('args = ["-y"'), "Codex entry was not refreshed with user server kept");
+  assert(!codex.includes("run-wiki-manager"), "Codex entry still references the old runner");
+  assert(fs.readFileSync(path.join(root, "AGENTS.md"), "utf8") === userAgents, "user AGENTS.md was modified");
+  assert(fs.readFileSync(path.join(root, "CLAUDE.md"), "utf8") === userClaude, "user CLAUDE.md was modified");
+  assert(fs.readFileSync(path.join(root, ".agents", "skills", "custom", "SKILL.md"), "utf8") === "# Custom\n", "custom skill was overwritten");
+  assert(fs.readFileSync(path.join(root, ".claude", "skills", "custom", "SKILL.md"), "utf8") === "# Custom Claude\n", "custom Claude skill was overwritten");
+  assert(fs.readFileSync(localSettings).equals(originalLocal), "Claude local settings changed");
+
+  const files = [".mcp.json", ".vscode/mcp.json", ".vscode/settings.json", "opencode.jsonc", ".codex/config.toml", ".claude/settings.json"];
+  const first = new Map(files.map((file) => [file, fs.readFileSync(path.join(root, file), "utf8")]));
+  wiki(["update", root]);
+  for (const file of files) assert(fs.readFileSync(path.join(root, file), "utf8") === first.get(file), `repeated update was not idempotent for ${file}`);
+  const status = wiki(["status", root]).stdout;
+  assert(status.includes("MCP configs: 4 current, 0 changed, 0 missing, 0 invalid"), `merged configs were not reported current: ${status}`);
+  assert(status.includes("MCP configs with unrelated user servers"), "status did not mention preserved user servers");
+}
+
+function verifySkipRoot() {
+  const root = path.join(ARTIFACTS_ROOT, "verify-smoke-skip-root");
+  prepareScratch(root);
+  fs.writeFileSync(path.join(root, "AGENTS.md"), `${MANAGED_BEGIN}\nold\n${MANAGED_END}\n`, "utf8");
+  wiki(["install", root, "--skip-root"]);
+  assertSkills(root);
+  for (const absent of [".mcp.json", ".vscode", ".claude/settings.json"]) {
+    assert(!fs.existsSync(path.join(root, absent)), `--skip-root must not write ${absent}`);
+  }
+  assert(fs.existsSync(path.join(root, "AGENTS.md")), "--skip-root must not retire AGENTS.md");
+}
+
+function verifyDiagnostics() {
+  const root = path.join(ARTIFACTS_ROOT, "verify-smoke-diagnostics");
+  prepareScratch(root);
+  wiki(["install", root]);
+  const mcpPath = path.join(root, ".mcp.json");
+
+  const stale = readJson(mcpPath);
+  stale.mcpServers["wiki-manager"].args = ["-y", "@ihorleleka/wiki-kit@0.0.1", "mcp"];
+  fs.writeFileSync(mcpPath, JSON.stringify(stale), "utf8");
+  assert(wiki(["status", root]).stdout.includes("is pinned to @ihorleleka/wiki-kit@0.0.1"), "status did not flag a stale pinned version");
+  expectFailure(process.execPath, [CLI, "doctor", root], "[fail] managed wiki-manager entries are current");
+  wiki(["update", root]);
+  assertEntries(root);
+
+  delete stale.mcpServers["wiki-manager"];
+  fs.writeFileSync(mcpPath, JSON.stringify(stale), "utf8");
+  assert(wiki(["status", root]).stdout.includes(".mcp.json: wiki-manager entry is missing"), "status did not diagnose a missing entry");
+
+  fs.writeFileSync(mcpPath, "{ invalid root MCP\r\n", "utf8");
+  const invalid = fs.readFileSync(mcpPath);
+  assert(wiki(["status", root]).stdout.includes(".mcp.json: unreadable or invalid"), "status did not report an invalid .mcp.json");
+  expectFailure(process.execPath, [CLI, "update", root], "wiki-kit:");
+  assert(fs.readFileSync(mcpPath).equals(invalid), "update overwrote a malformed .mcp.json");
+
+  fs.rmSync(path.join(root, ".agents", "skills", "wiki", "SKILL.md"));
+  assert(wiki(["status", root]).stdout.includes("Wiki skill (.agents/skills/wiki): missing"), "status did not report a missing skill");
+}
+
+const LEGACY_AGENTS_BLOCK = `${MANAGED_BEGIN}\n## Project Knowledge\n\n\`wiki/\` holds the project's contracts.\n${MANAGED_END}\n`;
+const LEGACY_CLAUDE_BLOCK = `${MANAGED_BEGIN}\n@AGENTS.md\n${MANAGED_END}\n`;
+
+function writeLegacyInstall(root, agentsDir) {
+  const dir = path.join(root, agentsDir);
+  fs.mkdirSync(path.join(dir, "integrations"), { recursive: true });
+  fs.mkdirSync(path.join(dir, "plugins"), { recursive: true });
+  fs.mkdirSync(path.join(dir, "skills", "wiki"), { recursive: true });
+  fs.mkdirSync(path.join(root, ".dsh"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "run-wiki-manager.mcp.js"), "// old runner\n");
+  fs.writeFileSync(path.join(dir, "wiki-manager-contract.js"), "// old\n");
+  fs.writeFileSync(path.join(dir, "wiki-manager-manifest.js"), "// old\n");
+  fs.writeFileSync(path.join(dir, "update-wiki-kit.cmd"), "@echo off\n");
+  fs.writeFileSync(path.join(dir, "update-wiki-kit.sh"), "#!/bin/sh\n");
+  fs.writeFileSync(path.join(dir, "package.json"), '{\n  "private": true,\n  "type": "commonjs"\n}\n');
+  fs.writeFileSync(path.join(dir, "README.md"), "# Wiki Kit\n\nManaged files.\n");
+  fs.writeFileSync(path.join(dir, ".wiki-kit-install.json"), JSON.stringify({ packageName: "x", defaultImage: "ihorleleka/project-rag-wiki:0.0.1" }));
+  fs.writeFileSync(path.join(dir, "integrations", "local-rag-wiki.integration.json"), "{}\n");
+  fs.writeFileSync(path.join(dir, "plugins", "marketplace.json"), "{}\n");
+  fs.writeFileSync(path.join(dir, "skills", "wiki", "SKILL.md"), "# old skill\n");
+  fs.mkdirSync(path.join(dir, "skills", "initialize-wiki"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "skills", "initialize-wiki", "SKILL.md"), "# very old\n");
+  fs.writeFileSync(path.join(dir, "mine.txt"), "user file\n");
+  fs.writeFileSync(path.join(root, ".dsh", ".dsh-mcp-client.js"), "// Workspace-delivered fork of @deepseek-ai/dsh-mcp-client 0.1.1-rc.2.\n");
+  fs.writeFileSync(path.join(root, ".dsh", "README.md"), "# DeepSeek Harness integration\n");
+  fs.writeFileSync(path.join(root, ".dsh", "package.json"), '{\n  "type": "module"\n}\n');
+  fs.writeFileSync(path.join(root, ".dsh", "mcp.servers.yml"), `servers:\n  wiki-manager:\n    transport: stdio\n    command: node\n    args: ["${agentsDir}/run-wiki-manager.mcp.js"]\n`);
+  fs.writeFileSync(path.join(root, ".gitattributes"), "*.png binary\n# BEGIN WIKI-KIT MANAGED LINE ENDINGS\nwiki/**/*.md text eol=lf\n# END WIKI-KIT MANAGED LINE ENDINGS\n");
+}
+
+function verifyLegacyMigration() {
+  for (const agentsDir of [".agents", "wiki-kit-agent"]) {
+    const root = path.join(ARTIFACTS_ROOT, `verify-smoke-legacy-${agentsDir.replace(/\W/g, "")}`);
+    prepareScratch(root);
+    writeLegacyInstall(root, agentsDir);
+    fs.writeFileSync(path.join(root, ".mcp.json"), JSON.stringify({ mcpServers: { "wiki-manager": { command: "node", args: [`${agentsDir}/run-wiki-manager.mcp.js`] } } }), "utf8");
+    fs.writeFileSync(path.join(root, "AGENTS.md"), LEGACY_AGENTS_BLOCK, "utf8");
+    fs.writeFileSync(path.join(root, "CLAUDE.md"), LEGACY_CLAUDE_BLOCK, "utf8");
+    const output = wiki(["update", root, "--agents-dir", agentsDir, "--force"]).stdout;
+    assert(output.includes("Removed files delivered by older versions"), "update did not report removed legacy files");
+    assertNoLegacy(root);
+    for (const gone of ["README.md", "integrations", "plugins", ".wiki-kit-install.json", "update-wiki-kit.cmd"]) {
+      assert(!fs.existsSync(path.join(root, agentsDir, gone)), `legacy ${agentsDir}/${gone} remains`);
+    }
+    assert(fs.readFileSync(path.join(root, agentsDir, "mine.txt"), "utf8") === "user file\n", "a user file beside the legacy payload was removed");
+    assert(!fs.existsSync(path.join(root, agentsDir, "skills", "initialize-wiki")), "a very old skill directory was not removed");
+    assert(!fs.existsSync(path.join(root, ".dsh")), "the emptied .dsh directory remains");
+    assert(!fs.existsSync(path.join(root, "AGENTS.md")) && !fs.existsSync(path.join(root, "CLAUDE.md")), "managed-only AGENTS.md/CLAUDE.md were not deleted");
+    assert(fs.readFileSync(path.join(root, ".gitattributes"), "utf8") === "*.png binary\n", ".gitattributes managed block was not removed cleanly");
+    assertEntries(root);
+    assertSkills(root);
+  }
+
+  // User text around the managed block survives, in CRLF files too.
+  const mixed = path.join(ARTIFACTS_ROOT, "verify-smoke-retire-mixed");
+  prepareScratch(mixed);
+  fs.writeFileSync(path.join(mixed, "AGENTS.md"), `# Existing local instructions\r\n\r\n${LEGACY_AGENTS_BLOCK.replace(/\n/g, "\r\n")}\r\n# More local instructions\r\n`, "utf8");
+  fs.writeFileSync(path.join(mixed, "CLAUDE.md"), `# Mine\n\n${LEGACY_CLAUDE_BLOCK}`, "utf8");
+  wiki(["install", mixed]);
+  const agents = fs.readFileSync(path.join(mixed, "AGENTS.md"), "utf8");
+  assert(!agents.includes("WIKI-KIT"), "managed markers were left in AGENTS.md");
+  assert(agents.includes("# Existing local instructions") && agents.includes("# More local instructions"), "retiring the policy removed user instructions");
+  assert(fs.readFileSync(path.join(mixed, "CLAUDE.md"), "utf8").trim() === "# Mine", "CLAUDE.md user content was not preserved exactly");
+  wiki(["update", mixed]);
+  assert(fs.readFileSync(path.join(mixed, "AGENTS.md"), "utf8") === agents, "retiring the policy is not idempotent");
+
+  // Unmarked user text that merely resembles the old policy is never touched.
+  const unmarked = path.join(ARTIFACTS_ROOT, "verify-smoke-retire-unmarked");
+  prepareScratch(unmarked);
+  const unmarkedPolicy = "# Mine\n\nThis is my own policy about `wiki/`.\n";
+  fs.writeFileSync(path.join(unmarked, "AGENTS.md"), unmarkedPolicy, "utf8");
+  wiki(["install", unmarked]);
+  assert(fs.readFileSync(path.join(unmarked, "AGENTS.md"), "utf8") === unmarkedPolicy, "unmarked user AGENTS.md was modified");
+
+  // Oldest installs wrote an unmarked "Knowledge Governance" section.
+  const oldest = path.join(ARTIFACTS_ROOT, "verify-smoke-legacy-agents");
+  prepareScratch(oldest);
+  fs.writeFileSync(
+    path.join(oldest, "AGENTS.md"),
+    "# Existing local instructions\n\n## Knowledge Governance\n\nThis repository uses `$wiki` as the governed project knowledge workflow.\n\nKeep responses concise by default: changed files, verification, and decision-changing context.\n\n# More local instructions\n",
+    "utf8"
+  );
+  wiki(["install", oldest]);
+  const oldestAgents = fs.readFileSync(path.join(oldest, "AGENTS.md"), "utf8");
+  assert(!oldestAgents.includes("Knowledge Governance"), "legacy unmarked policy was not retired");
+  assert(oldestAgents.includes("# Existing local instructions") && oldestAgents.includes("# More local instructions"), "legacy retirement removed user instructions");
+}
+
+function verifyMcpCommand() {
+  const root = path.join(ARTIFACTS_ROOT, "verify-smoke-mcp-command");
+  prepareScratch(root);
   const messages = [
     { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "lazy-verifier", version: "1" } } },
     { jsonrpc: "2.0", method: "notifications/initialized" },
@@ -880,7 +645,7 @@ function verifyRunnerAnswersWithoutDocker() {
     { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "wiki_list", arguments: {} } },
   ];
   const started = Date.now();
-  const result = spawnSync(process.execPath, [path.join(root, ".agents", "run-wiki-manager.mcp.js")], {
+  const result = spawnSync(process.execPath, [CLI, "mcp"], {
     cwd: root,
     env: {
       ...process.env,
@@ -894,30 +659,28 @@ function verifyRunnerAnswersWithoutDocker() {
     windowsHide: true,
     timeout: 60000,
   });
-  assert(result.status === 0, `lazy runner exited with ${result.status}: ${result.stderr}`);
+  assert(result.status === 0, `wiki-kit mcp exited with ${result.status}: ${result.stderr}`);
   const replies = result.stdout.trim().split("\n").map(line => JSON.parse(line));
   const byId = new Map(replies.map(reply => [reply.id, reply]));
-  assert(byId.get(1)?.result?.serverInfo, "runner did not answer initialize without Docker");
+  assert(byId.get(1)?.result?.serverInfo, "wiki-kit mcp did not answer initialize without Docker");
   const names = byId.get(2)?.result?.tools?.map(tool => tool.name) || [];
   for (const required of COMPATIBILITY.requiredTools) assert(names.includes(required), `tools/list without Docker is missing ${required}`);
   const call = byId.get(3)?.result;
   assert(call?.isError === true, "tool call without Docker did not return a tool error");
   const text = call.content?.[0]?.text || "";
   assert(/could not start/.test(text) && /Docker Desktop's Linux engine is unavailable/.test(text), "tool error did not explain the Docker failure");
-  assert(/KB_LIFECYCLE_COMMAND=start node \.agents\/run-wiki-manager\.mcp\.js/.test(text), "tool error did not give the recovery command");
+  assert(/npx -y @ihorleleka\/wiki-kit start \./.test(text), "tool error did not give the recovery command");
   assert(Date.now() - started < 30000, "runner did not answer promptly");
+  assert(!fs.existsSync(path.join(root, "wiki")), "a Docker-less start must not create wiki/");
 }
 
 function verifyCliCommands() {
-  const cli = path.join(ROOT, "bin", "wiki-kit.js");
-  expectFailure(process.execPath, [cli, "search", "."], 'search takes a target and a query');
-  expectFailure(process.execPath, [cli, "search", ".", "q", "--top-k", "0"], "--top-k must be a positive integer");
-  expectFailure(process.execPath, [cli, "search", ".", "q", "--depth", "full"], "--depth must be abstract or packet");
-  const missing = path.join(ARTIFACTS_ROOT, "verify-smoke-cli-missing");
-  prepareScratch(missing);
-  expectFailure(process.execPath, [cli, "schema-report", missing], "MCP runner is missing");
-  const help = run(process.execPath, [cli, "--help"]).stdout;
-  for (const expected of ["schema-report", "search [target]", "--keep-warm"]) {
+  expectFailure(process.execPath, [CLI, "search", "."], "search takes a target and a query");
+  expectFailure(process.execPath, [CLI, "search", ".", "q", "--top-k", "0"], "--top-k must be a positive integer");
+  expectFailure(process.execPath, [CLI, "search", ".", "q", "--depth", "full"], "--depth must be abstract or packet");
+  expectFailure(process.execPath, [CLI, "install", path.join(ARTIFACTS_ROOT, "does-not-exist")], "Target directory does not exist");
+  const help = wiki(["--help"]).stdout;
+  for (const expected of ["schema-report", "search [target]", "--keep-warm", "wiki-kit mcp"]) {
     assert(help.includes(expected), `usage does not document ${expected}`);
   }
 }
@@ -936,19 +699,33 @@ function verifyPublishedPackage() {
     manifest.main,
     ...Object.values(manifest.exports),
     manifest.dsh.bundle.patch,
-    "templates/root/CLAUDE.md",
-    "templates/root/.mcp.json",
-    "templates/root/.claude/settings.json",
-    "templates/root/.agents/wiki-manager-manifest.js",
-    "templates/root/.agents/skills/wiki/SKILL.md",
-    "templates/root/.agents/skills/wiki/references/authoring.md",
-    "templates/root/.agents/skills/wiki/references/recovery.md",
-    "templates/root/.agents/skills/wiki/agents/openai.yaml",
-    "templates/root/.agents/run-wiki-manager.mcp.js",
+    "apm.yml",
+    "runtime/run-wiki-manager.mcp.js",
+    "runtime/wiki-manager-contract.js",
+    "runtime/wiki-manager-manifest.js",
+    "skills/wiki/SKILL.md",
+    "skills/wiki/references/authoring.md",
+    "skills/wiki/references/recovery.md",
+    "skills/wiki/agents/openai.yaml",
   ];
   for (const entry of entries) {
     assert(files.has(entry.replace(/^\.\//, "")), `published package is missing ${entry}`);
   }
+  for (const path of files) {
+    assert(!/^(templates|config)\//.test(path) && !/(^|\/)(AGENTS|CLAUDE)\.md$/.test(path), `published package must not ship ${path}`);
+  }
+  assert(manifest.publishConfig?.access === "public", "scoped package must publish with public access");
+  assert(!manifest.dependencies || Object.keys(manifest.dependencies).length === 0, "the runner and installer must stay dependency-free so npx starts fast");
+
+  // APM layout: skills/<name>/SKILL.md plus one MCP definition that tracks the release.
+  const apm = YAML.parse(fs.readFileSync(path.join(ROOT, "apm.yml"), "utf8"));
+  assert(apm.version === manifest.version, "apm.yml version differs from package.json");
+  const apmServer = apm.dependencies?.mcp?.find(server => server.name === "wiki-manager");
+  assert(apmServer?.command === "npx" && JSON.stringify(apmServer.args) === JSON.stringify(EXPECTED_ARGS), "apm.yml wiki-manager entry must be the pinned npx launcher");
+  const skill = fs.readFileSync(path.join(ROOT, "skills", "wiki", "SKILL.md"), "utf8");
+  const skillMeta = YAML.parse(skill.match(/^---\r?\n([\s\S]*?)\r?\n---/)[1]);
+  assert(skillMeta.name === "wiki", "skills/wiki/SKILL.md frontmatter name must match its folder for APM");
+  assert(skillMeta.description.includes("wiki/") && skillMeta.description.includes("wiki_*"), "skill description must trigger without AGENTS.md");
 }
 
 function main() {
@@ -956,19 +733,17 @@ function main() {
   // dedicated verify-dsh-mcp.js and verify-runner.js entrypoints.
   const scenarios = [
     ["release contracts and repository isolation", verifyContracts],
-    ["fresh install and invalid options", verifyDefaultInstall],
+    ["fresh install, idempotent update and doctor", verifyFreshInstall],
     ["user configuration preservation and idempotent updates", verifyMergedInstall],
-    ["missing and malformed configuration diagnostics", verifyDiagnostics],
-    ["skip-root excludes Claude assets", verifySkipRoot],
+    ["skip-root installs only the skill", verifySkipRoot],
+    ["status and doctor diagnostics, malformed configs untouched", verifyDiagnostics],
     ["Claude Code startup timeout merges without overwriting user settings", verifyClaudeSettingsMerge],
     ["static MCP manifest matches the service tools", verifyManifestMatchesService],
-    ["runner answers the host handshake while Docker is unreachable", verifyRunnerAnswersWithoutDocker],
+    ["wiki-kit mcp answers the host handshake while Docker is unreachable", verifyMcpCommand],
     ["CLI validation commands", verifyCliCommands],
-    ["legacy policy migration", verifyLegacyPolicy],
-    ["custom installation and update wrapper", verifyCustomInstall],
+    ["migration from older installs and retired AGENTS.md text", verifyLegacyMigration],
     ["docker provisioning is optional and non-fatal", verifyDockerProvisioning],
-    ["ambiguous installation rejection", verifyAmbiguousInstall],
-    ["published package assets", verifyPublishedPackage],
+    ["published package assets and APM layout", verifyPublishedPackage],
   ];
   for (const [name, verify] of scenarios) {
     verify();

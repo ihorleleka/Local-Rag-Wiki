@@ -1,0 +1,19 @@
+name: Resolve release version
+description: Derive the semver from the pushed tag (X.Y.Z or vX.Y.Z) and fail on anything else.
+outputs:
+  version:
+    description: Release version without the leading v
+    value: ${{ steps.resolve.outputs.version }}
+runs:
+  using: composite
+  steps:
+    - id: resolve
+      shell: bash
+      run: |
+        RAW="${GITHUB_REF_NAME}"
+        VERSION="${RAW#v}"
+        if [[ ! "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+          echo "Release tag must be X.Y.Z or vX.Y.Z; received: ${RAW}" >&2
+          exit 1
+        fi
+        echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"

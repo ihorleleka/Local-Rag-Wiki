@@ -6,7 +6,7 @@ const path = require("path");
 
 const ROOT = path.resolve(__dirname, "..");
 const SCRATCH_ROOT = path.join(ROOT, ".artifacts", "verify-runner");
-const RUNNER_PATH = path.join(SCRATCH_ROOT, ".agents", "run-wiki-manager.mcp.js");
+const RUNNER_PATH = path.join(ROOT, "runtime", "run-wiki-manager.mcp.js");
 const CONTAINER_NAME = `wiki-kit-runner-test-${process.pid}`;
 const KB_VOLUME = `${CONTAINER_NAME}-kb-data`;
 const HF_CACHE_VOLUME = `${CONTAINER_NAME}-hf-cache`;
@@ -16,14 +16,13 @@ const FAILURE_KB_VOLUME = `${FAILURE_CONTAINER_NAME}-kb-data`;
 const TIMEOUT_MS = 120000;
 const { DEFAULT_IMAGE } = require(path.join(
   ROOT,
-  "templates",
-  "root",
-  ".agents",
+  "runtime",
   "wiki-manager-contract.js"
 ));
 const TEST_ENV = {
   ...process.env,
   KB_IMAGE: process.env.KB_IMAGE || DEFAULT_IMAGE,
+  KB_WORKSPACE_ROOT: SCRATCH_ROOT,
   KB_CONTAINER_NAME: CONTAINER_NAME,
   KB_VOLUME,
   HF_CACHE_VOLUME,
@@ -228,7 +227,8 @@ function assertCrashDumpLimits() {
 
 async function assertLegacyContainerIsNotRecreated(lifecycleArgs) {
   // Simulate a container created by an older installed runner without the limit.
-  const legacyRunnerPath = path.join(SCRATCH_ROOT, ".agents", "legacy-runner.js");
+  // It needs the contract and manifest beside it, so it lives next to the runner.
+  const legacyRunnerPath = path.join(ROOT, "runtime", ".legacy-runner.verify.js");
   const runner = fs.readFileSync(RUNNER_PATH, "utf8");
   const legacyRunner = runner.replace(/"--ulimit"\s*,\s*"core=0:0"\s*,/, "");
   if (legacyRunner === runner) fail("Could not prepare the legacy runner fixture");
@@ -237,6 +237,7 @@ async function assertLegacyContainerIsNotRecreated(lifecycleArgs) {
   run(process.execPath, [legacyRunnerPath], {
     env: { ...TEST_ENV, KB_LIFECYCLE_COMMAND: "start" },
   });
+  fs.rmSync(legacyRunnerPath, { force: true });
   const legacy = inspectContainer();
   if (legacy.HostConfig.Ulimits?.some((limit) => limit.Name === "core" && limit.Soft === 0 && limit.Hard === 0)) {
     fail("Legacy fixture unexpectedly already disables core dumps");

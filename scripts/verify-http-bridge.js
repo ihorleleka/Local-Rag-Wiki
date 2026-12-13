@@ -8,7 +8,7 @@ const http = require("node:http");
 const { performance } = require("node:perf_hooks");
 const {
   createMcpMessageHandler,
-} = require("../templates/root/.agents/run-wiki-manager.mcp.js");
+} = require("../runtime/run-wiki-manager.mcp.js");
 
 const initialize = {
   jsonrpc: "2.0", id: "client-initialize", method: "initialize",
@@ -309,8 +309,8 @@ test("expired initialized notification renews once without duplicate or output",
 });
 
 // --- Lazy initialization: static manifest answers, queued calls, deadline, retry ---
-const manifestModule = require("../templates/root/.agents/wiki-manager-manifest.js");
-const { createWarmingHandler } = require("../templates/root/.agents/run-wiki-manager.mcp.js");
+const manifestModule = require("../runtime/wiki-manager-manifest.js");
+const { createWarmingHandler } = require("../runtime/run-wiki-manager.mcp.js");
 
 async function withWarming(test, { warmupTimeoutMs = 2000 } = {}) {
   const requests = [];
@@ -409,7 +409,7 @@ test("lazy init: past the deadline a call gets a clear warming-up error and a la
     const text = output[0].result.content[0].text;
     assert.match(text, /warming up/);
     assert.match(text, /do not fall back to local-file mode silently/);
-    assert.match(text, /KB_LIFECYCLE_COMMAND=start node /);
+    assert.match(text, /npx -y @ihorleleka\/wiki-kit start /);
     assert.match(text, /new session/);
     gate.resolve();
     await until(() => handler.getPhase() === "ready");
@@ -431,7 +431,7 @@ test("lazy init: a failed warm-up reports recovery guidance and the next call re
     await until(() => output.length === 1);
     const text = output[0].result.content[0].text;
     assert.match(text, /could not start: Docker Desktop's Linux engine is unavailable/);
-    assert.match(text, /npx github:ihorleleka\/Local-Rag-Wiki start \./);
+    assert.match(text, /npx -y @ihorleleka\/wiki-kit start \./);
     output.length = 0;
     await send(toolCall("retry"));
     await until(() => gate.calls === 2);
