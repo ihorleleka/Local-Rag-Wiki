@@ -44,6 +44,10 @@ APM holds back MCP servers declared by dependencies until you approve them (`apm
 re-declare the entry in your own `apm.yml`. VS Code has no APM target; run the `npx` installer for
 `.vscode/mcp.json`.
 
+### Across several repositories
+
+[Agent Bundler](https://github.com/ihorleleka/agent-bundler) applies APM packages like this one to a whole set of repositories from a single link or `.agentbundle.yaml`. Compose the bundle in the [web editor](https://ihorleleka.dev/forge/agent-bundler/); its `wiki-superpowers` sample installs this wiki together with superpowers. The two complement each other: a bundle sets the agents up, and the wiki gives them the project knowledge.
+
 ## Day-to-day use
 
 You mostly don't need to do anything: agents load the `wiki` skill when a
