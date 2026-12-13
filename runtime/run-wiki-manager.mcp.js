@@ -80,8 +80,9 @@ const FIND_FREE_PORT =
 const REQUEST_TIMEOUT_MS = 2500;
 const READY_TIMEOUT_MS = 8000;
 // Max time to wait for the container to report healthy on first start (ms).
-// The image is pulled at install time; this covers the one-time ~80 MB
-// embedding-model download plus index build on a slow connection.
+// The runner pulls a missing image before the first start (see ensureImage);
+// this covers the one-time ~80 MB embedding-model download plus index build on
+// a slow connection.
 const HEALTH_TIMEOUT_MS = parseTimeoutMs(
   process.env.KB_HEALTH_TIMEOUT_MS,
   120000,
@@ -467,6 +468,27 @@ async function removeContainer() {
   }
 }
 
+// Pull the pinned image explicitly when it is not present locally, so progress
+// goes to stderr and a failure names the image instead of surfacing as a
+// generic `docker run` error.
+async function ensureImage() {
+  try {
+    await runCapture("docker", ["image", "inspect", IMAGE], { echoStderr: false });
+    return;
+  } catch (error) {
+    if (error?.code === "ENOENT") throw error;
+  }
+  process.stderr.write(`Pulling ${IMAGE} (first start only)...\n`);
+  try {
+    await run("docker", ["pull", IMAGE]);
+  } catch (error) {
+    throw new Error(
+      `Could not pull the wiki image ${IMAGE}. Check network access and that this version is published, or set KB_IMAGE to a local image. ${error.message}`,
+      { cause: error }
+    );
+  }
+}
+
 async function startContainer(port) {
   const wikiPath = path.join(ROOT, "wiki");
   // The wiki is bind-mounted into the container; create it so Docker does not
@@ -558,6 +580,7 @@ async function startContainer(port) {
     );
   }
   dockerArgs.push(IMAGE);
+  await ensureImage();
   await run("docker", dockerArgs);
 }
 
