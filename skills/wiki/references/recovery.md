@@ -18,6 +18,6 @@ error means the container is still starting: retry shortly.
   in `.claude/settings.json`.
 ## Meanwhile
 
-Read `wiki/` files directly, validate notes with
-`npx -y @ihorleleka/wiki-kit schema-report .`, and search with
+Read `wiki/` files directly, validate notes once with
+`npx -y @ihorleleka/wiki-kit schema-report .` (run it in the repository root; it starts a temporary container), and search with
 `npx -y @ihorleleka/wiki-kit search . "<query>"` (`--json` for raw output).

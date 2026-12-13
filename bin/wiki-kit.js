@@ -1366,6 +1366,30 @@ function callRunnerTools(targetRoot, calls, { timeoutMs = 240000 } = {}) {
   });
 }
 
+// schema-report and search need the service but are not the managed session:
+// a container they had to start is stopped again, so repeated or delegated runs
+// never leave stray wiki containers behind.
+async function withTransientService(targetRoot, action) {
+  const containerName = deriveResourceNames(targetRoot, process.env).containerName;
+  const alreadyRunning = inspectContainerImage(containerName).running;
+  if (!alreadyRunning) {
+    console.error(
+      `wiki-kit: no wiki container is running for ${targetRoot}; starting a temporary one and stopping it when done.`
+    );
+  }
+  try {
+    return await action();
+  } finally {
+    if (!alreadyRunning) {
+      try {
+        runRunnerCommand(targetRoot, "stop");
+      } catch (error) {
+        console.warn(`wiki-kit: could not stop the temporary container ${containerName}: ${error.message}`);
+      }
+    }
+  }
+}
+
 function formatSchemaReport(report) {
   const lines = [];
   const summary = report.summary || {};
@@ -1388,13 +1412,15 @@ function formatSchemaReport(report) {
 
 async function runSchemaReport(options) {
   const { targetRoot } = getInstallState(options);
-  const [{ payload: report, settled }] = await callRunnerTools(targetRoot, [
-    {
-      name: "wiki_schema_report",
-      // The first answer is the last cached audit; poll until the refresh lands.
-      until: (value) => value?.audit && value.audit.stale === false && value.audit.status === "idle",
-    },
-  ]);
+  const [{ payload: report, settled }] = await withTransientService(targetRoot, () =>
+    callRunnerTools(targetRoot, [
+      {
+        name: "wiki_schema_report",
+        // The first answer is the last cached audit; poll until the refresh lands.
+        until: (value) => value?.audit && value.audit.stale === false && value.audit.status === "idle",
+      },
+    ])
+  );
   if (options.json) {
     console.log(JSON.stringify(report, null, 2));
   } else {
@@ -1417,7 +1443,9 @@ async function runSearch(options) {
   if (options.depth) args.depth = options.depth;
   if (options.pathPrefix) args.path_prefix = options.pathPrefix;
   if (options.includeInactive) args.include_inactive = true;
-  const [{ payload }] = await callRunnerTools(targetRoot, [{ name: "wiki_search", arguments: args }]);
+  const [{ payload }] = await withTransientService(targetRoot, () =>
+    callRunnerTools(targetRoot, [{ name: "wiki_search", arguments: args }])
+  );
   if (options.json) {
     console.log(JSON.stringify(payload, null, 2));
     return;

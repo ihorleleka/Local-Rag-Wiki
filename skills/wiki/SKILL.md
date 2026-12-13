@@ -35,8 +35,9 @@ but the tools are missing or failing, tell the user and follow
 
 The managed tools index the checkout the client session started in. When you
 work in another worktree or branch, edit that checkout's `wiki/` files directly
-and validate with `npx -y @ihorleleka/wiki-kit schema-report <path>`;
-do not write branch-only knowledge through tools bound to another checkout.
+and validate with `npx -y @ihorleleka/wiki-kit schema-report <that checkout's root>`
+(it starts a temporary container and stops it again; run it once, not in loops or
+per subagent); do not write branch-only knowledge through tools bound to another checkout.
 
 ## Query Rule
 
