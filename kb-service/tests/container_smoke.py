@@ -10,7 +10,7 @@ import sys
 
 
 ROOT = Path(__file__).resolve().parents[2]
-CONTRACT_PATH = ROOT / "templates" / "root" / ".agents" / "wiki-manager-contract.js"
+CONTRACT_PATH = ROOT / "runtime" / "wiki-manager-contract.js"
 
 
 def release_contract() -> dict:
