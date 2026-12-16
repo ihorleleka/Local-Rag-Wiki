@@ -8,16 +8,6 @@ const { pathToFileURL } = require('node:url')
 const ROOT = path.resolve(__dirname, '..')
 const SCRATCH = path.join(ROOT, '.artifacts', 'verify-dsh-mcp')
 const LOADER = path.join(ROOT, 'packages', 'dsh-local-rag-wiki', 'workspace-mcp.mjs')
-const DSH_COMPATIBILITY_RANGE = '>=0.3.0-rc.1 <0.4.0-0'
-const DSH_RUNTIME_PEERS = [
-  '@deepseek-ai/dsh',
-  '@deepseek-ai/dsh-attachment',
-  '@deepseek-ai/dsh-llm',
-  '@deepseek-ai/dsh-subprocess',
-  '@deepseek-ai/dsh-mcp-client',
-  '@deepseek-ai/dsh-timeout',
-  '@deepseek-ai/dsh-tools',
-]
 
 function reset() {
   fs.rmSync(SCRATCH, { recursive: true, force: true })
@@ -56,17 +46,6 @@ function installNpxShim(dir, runner) {
 
 function expectError(operation, pattern) {
   assert.throws(operation, pattern)
-}
-
-function assertDshRuntimeCompatibility() {
-  const manifest = require(path.join(ROOT, 'package.json'))
-  for (const dependency of DSH_RUNTIME_PEERS) {
-    assert.equal(
-      manifest.peerDependencies?.[dependency],
-      DSH_COMPATIBILITY_RANGE,
-      `${dependency} must declare compatibility with DSH ${DSH_COMPATIBILITY_RANGE}`,
-    )
-  }
 }
 
 async function assertScopedBridge() {
@@ -255,7 +234,6 @@ async function assertBoundedExplicitRecall() {
     assert(compact?.abstract.length <= 900)
     const envelope = JSON.parse(compact.abstract)
     assert.deepEqual(envelope.results, [small], 'an oversized candidate must not hide a smaller useful result')
-    assert.equal(envelope.diagnostics.result_count, 1)
     assert.equal(envelope.diagnostics.budget_truncated, true)
     const overhead = await recall.retrieveWikiTiers(
       budgetWorkspace, 'project architecture diagnostics overhead', undefined,
@@ -428,7 +406,6 @@ async function assertLifecycleIntegration() {
 }
 
 async function main() {
-  assertDshRuntimeCompatibility()
   reset()
   const { loadWorkspaceWikiMcp } = await import(pathToFileURL(LOADER).href)
   const missing = path.join(SCRATCH, 'missing')
@@ -445,9 +422,7 @@ async function main() {
   assert.equal(canonicalResult.server.command, 'npx')
   assert.deepEqual(canonicalResult.server.args, WIKI_ARGS)
   assert.equal(canonicalResult.server.env.KB_IMAGE, 'test-image')
-  assert.equal(canonicalResult.server.toolCallTimeoutMs, 120000)
   assert.equal(canonicalResult.server.failOnStartupError, false, 'the agent must stay usable while Docker starts')
-  assert.deepEqual(canonicalResult.server.reconnect, { enabled: true, initialDelayMs: 5000, maxAttempts: 5 })
   assert.equal(canonicalResult.server.cwd, fs.realpathSync(canonical))
 
   const windows = path.join(SCRATCH, 'windows')

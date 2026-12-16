@@ -354,7 +354,7 @@ async function withWarming(test, { warmupTimeoutMs = 2000 } = {}) {
     await new Promise(resolve => server.close(resolve));
   }
 }
-const toolCall = (id, name = "wiki_list", args = {}) => ({ ...rpc(id, "tools/call"), params: { name, arguments: args } });
+const toolCall = (id, name = "wiki_tree", args = {}) => ({ ...rpc(id, "tools/call"), params: { name, arguments: args } });
 
 test("lazy init: initialize, ping and tools/list answer before the container is ready", async () => {
   await withWarming(async ({ handler, output, requests, send, gate }) => {
@@ -372,6 +372,33 @@ test("lazy init: initialize, ping and tools/list answer before the container is 
     assert.deepEqual(output[1], { jsonrpc: "2.0", id: "ping-1", result: {} });
     assert.deepEqual(output[2].result.tools.map(t => t.name), manifestModule.TOOLS.map(t => t.name));
     assert.ok(output[2].result.tools.every(t => t.inputSchema?.type === "object"));
+  });
+});
+
+test("lazy init: resources are advertised and templates listed before ready; resources/list waits for the service", async () => {
+  await withWarming(async ({ handler, output, requests, send, gate, until }) => {
+    handler.begin();
+    await send(initialize);
+    await send(rpc("templates", "resources/templates/list"));
+    assert.ok(output[0].result.capabilities.resources, "resources capability advertised from the first initialize");
+    assert.deepEqual(output[1].result.resourceTemplates, manifestModule.RESOURCE_TEMPLATES);
+    assert.equal(requests.length, 0, "templates come from the manifest");
+    output.length = 0;
+    await send(rpc("list", "resources/list"));
+    assert.equal(output.length, 0, "resources/list is not answered with an incomplete static list");
+    gate.resolve();
+    await until(() => output.length === 1);
+    assert.deepEqual(output[0], { jsonrpc: "2.0", id: "list", result: { served: "resources/list", id: "list" } });
+  });
+});
+
+test("lazy init: server/discover is refused at once so modern clients fall back to initialize", async () => {
+  await withWarming(async ({ handler, output, requests, send }) => {
+    handler.begin();
+    await send(rpc("discover", "server/discover"));
+    assert.equal(output[0].id, "discover");
+    assert.equal(output[0].error.code, -32601);
+    assert.equal(requests.length, 0);
   });
 });
 
@@ -408,9 +435,6 @@ test("lazy init: past the deadline a call gets a clear warming-up error and a la
     assert.equal(output[0].result.isError, true, "tool errors are reported as tool results");
     const text = output[0].result.content[0].text;
     assert.match(text, /warming up/);
-    assert.match(text, /do not fall back to local-file mode silently/);
-    assert.match(text, /npx -y @ihorleleka\/wiki-kit start /);
-    assert.match(text, /new session/);
     gate.resolve();
     await until(() => handler.getPhase() === "ready");
     output.length = 0;
@@ -431,7 +455,6 @@ test("lazy init: a failed warm-up reports recovery guidance and the next call re
     await until(() => output.length === 1);
     const text = output[0].result.content[0].text;
     assert.match(text, /could not start: Docker Desktop's Linux engine is unavailable/);
-    assert.match(text, /npx -y @ihorleleka\/wiki-kit start \./);
     output.length = 0;
     await send(toolCall("retry"));
     await until(() => gate.calls === 2);

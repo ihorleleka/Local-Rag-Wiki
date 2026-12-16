@@ -12,14 +12,26 @@ It indexes repository wiki notes and serves retrieval and safe write tools.
 
 ## MCP tools
 
-- read/retrieval: `wiki_search`, `wiki_read`, `wiki_list`, `wiki_tree`, `wiki_schema_report`
+- read/retrieval: `wiki_search`, `wiki_read`, `wiki_tree`, `wiki_schema_report`
 - write/maintenance: `wiki_edit`, `wiki_write`, `wiki_capture`, `wiki_delete`, `wiki_rename`
 
-`wiki_search` supports tiered retrieval: `depth="abstract"` returns cheap L0 one-liners for scanning, `depth="packet"` (default) returns L1 context packets, and `wiki_read` returns the full L2 note. Pass `path_prefix` to scope retrieval to a directory subtree. `wiki_tree` browses the wiki as a navigable tree (ls/tree style) with per-note kind, status, and freshness.
+`wiki_search` has two depths: `"abstract"` returns one-line summaries for scanning and `"packet"` (default) returns compact context packets; `wiki_read` returns the full note. Pass `path_prefix` to scope retrieval to a directory subtree. `wiki_tree` lists notes as a directory tree with each note's kind, status and freshness.
 
-L0 packet results include `trust.status`, `trust.last_verified`, schema, freshness,
+Read tools carry the MCP `readOnlyHint`; `wiki_write`, `wiki_delete` and `wiki_rename` carry `destructiveHint`.
+
+## MCP resources
+
+The same knowledge is readable as standard MCP resources, so resource-aware clients and adapters (for example ones that mount an MCP server as files) need no tool calls:
+
+- `wiki://tree` (`application/json`): the `wiki_tree` result for the whole wiki.
+- `wiki://schema` (`application/json`): the `wiki_schema_report` result.
+- `wiki://notes/<path>` (`text/markdown`): one listed resource per indexed note, also readable through the template `wiki://notes/{path*}`.
+
+Resources are read-only and use the same path checks as `wiki_read`; writes stay tools.
+
+Abstract results include `trust.status`, `trust.last_verified`, schema, freshness,
 evidence, and verification signals. Pending investigations are searchable candidates,
-not accepted facts; non-active or unknown-status L0 packets require verification.
+not accepted facts; non-active or unknown-status results require verification.
 Deprecated/superseded notes require `include_inactive: true`. The DSH bundle's
 automatic recall admits only explicitly trusted active results; explicit `$wiki`
 and model-directed tools remain available for deliberate inspection. Trust signals
@@ -49,8 +61,7 @@ Typed note kinds: `rule`, `decision`, `reference`, `runbook`, `glossary`, and `i
 - Concurrent updates are eventually consistent, with the last completed replacement winning;
   exact matching is not a whole-note optimistic concurrency guarantee.
 - Successful edit, write, delete, rename, and capture calls schedule a targeted
-  reindex and return immediately with `index_status: "scheduled"`; use a later
-  read/search after indexing completes.
+  reindex and return immediately; use a later read/search after indexing completes.
 
 ## Runtime defaults
 

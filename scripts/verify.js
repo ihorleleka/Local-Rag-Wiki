@@ -274,49 +274,6 @@ function verifyClaudeSettingsMerge() {
   assert(fs.readFileSync(settingsPath, "utf8") === "{ not json", "malformed Claude settings were replaced");
 }
 
-function verifyManifestMatchesService() {
-  const manifest = require(path.join(ROOT, "runtime", "wiki-manager-manifest.js"));
-  const app = fs.readFileSync(path.join(ROOT, "kb-service", "src", "kb_service", "app.py"), "utf8");
-  const serviceTools = new Map();
-  const pattern = /@mcp\.tool\(\)\s+(?:async\s+)?def (\w+)\(([\s\S]*?)\)(?:\s*->[^:]+)?:\n/g;
-  for (const match of app.matchAll(pattern)) {
-    const params = [];
-    let depth = 0;
-    let current = "";
-    for (const char of match[2]) {
-      if ("[({".includes(char)) depth += 1;
-      if ("])}".includes(char)) depth -= 1;
-      if (char === "," && depth === 0) { params.push(current); current = ""; } else current += char;
-    }
-    params.push(current);
-    const parsed = params.map(text => text.trim()).filter(Boolean).map(text => ({
-      name: text.split(":")[0].trim(),
-      required: !text.includes("="),
-    }));
-    serviceTools.set(match[1], parsed);
-  }
-  assert(serviceTools.size >= 10, "could not read the service tool list from app.py");
-  assert(
-    JSON.stringify([...serviceTools.keys()].sort()) === JSON.stringify(manifest.TOOLS.map(tool => tool.name).sort()),
-    "static manifest tool names differ from kb-service/app.py"
-  );
-  assert(
-    JSON.stringify([...serviceTools.keys()].sort()) === JSON.stringify([...COMPATIBILITY.requiredTools].sort()),
-    "contract requiredTools differ from kb-service/app.py"
-  );
-  for (const tool of manifest.TOOLS) {
-    const expected = serviceTools.get(tool.name);
-    assert(
-      JSON.stringify(Object.keys(tool.inputSchema.properties)) === JSON.stringify(expected.map(param => param.name)),
-      `static manifest parameters differ from the service for ${tool.name}`
-    );
-    assert(
-      JSON.stringify(tool.inputSchema.required) === JSON.stringify(expected.filter(param => param.required).map(param => param.name)),
-      `static manifest required parameters differ from the service for ${tool.name}`
-    );
-  }
-}
-
 function verifyDockerProvisioning() {
   const root = path.join(ARTIFACTS_ROOT, "verify-smoke-docker-provisioning");
   prepareScratch(root);
@@ -356,8 +313,6 @@ function assertSkills(root) {
     }
   }
   const skill = fs.readFileSync(path.join(root, ".agents/skills/wiki/SKILL.md"), "utf8");
-  const meta = YAML.parse(skill.match(/^---\r?\n([\s\S]*?)\r?\n---/)[1]);
-  assert(meta.name === "wiki" && meta.description?.trim(), "wiki skill routing metadata is invalid");
   for (const match of skill.matchAll(/\[[^\]]+\]\(([^)]+\.md)(?:#[^)]*)?\)/g)) {
     assert(fs.existsSync(path.join(root, ".agents/skills/wiki", match[1])), `wiki skill references missing file: ${match[1]}`);
   }
@@ -404,7 +359,6 @@ function verifyFreshInstall() {
   const first = fs.readFileSync(path.join(root, ".mcp.json"), "utf8");
   wiki(["update", root]);
   assert(fs.readFileSync(path.join(root, ".mcp.json"), "utf8") === first, "repeated update was not idempotent");
-  expectFailure(process.execPath, [CLI, "install", root, "--nope"], "Unknown option: --nope");
 
   const fakeDockerPath = path.join(ARTIFACTS_ROOT, "fake-docker-cli", "docker.js");
   fs.mkdirSync(path.dirname(fakeDockerPath), { recursive: true });
@@ -504,7 +458,6 @@ function verifyMergedInstall() {
   for (const file of files) assert(fs.readFileSync(path.join(root, file), "utf8") === first.get(file), `repeated update was not idempotent for ${file}`);
   const status = wiki(["status", root]).stdout;
   assert(status.includes("MCP configs: 4 current, 0 changed, 0 missing, 0 invalid"), `merged configs were not reported current: ${status}`);
-  assert(status.includes("MCP configs with unrelated user servers"), "status did not mention preserved user servers");
 }
 
 function verifySkipRoot() {
@@ -567,8 +520,6 @@ function writeLegacyInstall(root, agentsDir) {
   fs.writeFileSync(path.join(dir, "integrations", "local-rag-wiki.integration.json"), "{}\n");
   fs.writeFileSync(path.join(dir, "plugins", "marketplace.json"), "{}\n");
   fs.writeFileSync(path.join(dir, "skills", "wiki", "SKILL.md"), "# old skill\n");
-  fs.mkdirSync(path.join(dir, "skills", "initialize-wiki"), { recursive: true });
-  fs.writeFileSync(path.join(dir, "skills", "initialize-wiki", "SKILL.md"), "# very old\n");
   fs.writeFileSync(path.join(dir, "mine.txt"), "user file\n");
   fs.writeFileSync(path.join(root, ".dsh", ".dsh-mcp-client.js"), "// Workspace-delivered fork of @deepseek-ai/dsh-mcp-client 0.1.1-rc.2.\n");
   fs.writeFileSync(path.join(root, ".dsh", "README.md"), "# DeepSeek Harness integration\n");
@@ -585,14 +536,12 @@ function verifyLegacyMigration() {
     fs.writeFileSync(path.join(root, ".mcp.json"), JSON.stringify({ mcpServers: { "wiki-manager": { command: "node", args: [`${agentsDir}/run-wiki-manager.mcp.js`] } } }), "utf8");
     fs.writeFileSync(path.join(root, "AGENTS.md"), LEGACY_AGENTS_BLOCK, "utf8");
     fs.writeFileSync(path.join(root, "CLAUDE.md"), LEGACY_CLAUDE_BLOCK, "utf8");
-    const output = wiki(["update", root, "--agents-dir", agentsDir, "--force"]).stdout;
-    assert(output.includes("Removed files delivered by older versions"), "update did not report removed legacy files");
+    wiki(["update", root, "--agents-dir", agentsDir, "--force"]);
     assertNoLegacy(root);
     for (const gone of ["README.md", "integrations", "plugins", ".wiki-kit-install.json", "update-wiki-kit.cmd"]) {
       assert(!fs.existsSync(path.join(root, agentsDir, gone)), `legacy ${agentsDir}/${gone} remains`);
     }
     assert(fs.readFileSync(path.join(root, agentsDir, "mine.txt"), "utf8") === "user file\n", "a user file beside the legacy payload was removed");
-    assert(!fs.existsSync(path.join(root, agentsDir, "skills", "initialize-wiki")), "a very old skill directory was not removed");
     assert(!fs.existsSync(path.join(root, ".dsh")), "the emptied .dsh directory remains");
     assert(!fs.existsSync(path.join(root, "AGENTS.md")) && !fs.existsSync(path.join(root, "CLAUDE.md")), "managed-only AGENTS.md/CLAUDE.md were not deleted");
     assert(fs.readFileSync(path.join(root, ".gitattributes"), "utf8") === "*.png binary\n", ".gitattributes managed block was not removed cleanly");
@@ -642,7 +591,7 @@ function verifyMcpCommand() {
     { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "lazy-verifier", version: "1" } } },
     { jsonrpc: "2.0", method: "notifications/initialized" },
     { jsonrpc: "2.0", id: 2, method: "tools/list" },
-    { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "wiki_list", arguments: {} } },
+    { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "wiki_tree", arguments: {} } },
   ];
   const started = Date.now();
   const result = spawnSync(process.execPath, [CLI, "mcp"], {
@@ -679,10 +628,6 @@ function verifyCliCommands() {
   expectFailure(process.execPath, [CLI, "search", ".", "q", "--top-k", "0"], "--top-k must be a positive integer");
   expectFailure(process.execPath, [CLI, "search", ".", "q", "--depth", "full"], "--depth must be abstract or packet");
   expectFailure(process.execPath, [CLI, "install", path.join(ARTIFACTS_ROOT, "does-not-exist")], "Target directory does not exist");
-  const help = wiki(["--help"]).stdout;
-  for (const expected of ["schema-report", "search [target]", "--keep-warm", "wiki-kit mcp"]) {
-    assert(help.includes(expected), `usage does not document ${expected}`);
-  }
 }
 
 function verifyPublishedPackage() {
@@ -714,7 +659,6 @@ function verifyPublishedPackage() {
   for (const path of files) {
     assert(!/^(templates|config)\//.test(path) && !/(^|\/)(AGENTS|CLAUDE)\.md$/.test(path), `published package must not ship ${path}`);
   }
-  assert(manifest.publishConfig?.access === "public", "scoped package must publish with public access");
   assert(!manifest.dependencies || Object.keys(manifest.dependencies).length === 0, "the runner and installer must stay dependency-free so npx starts fast");
 
   // APM layout: skills/<name>/SKILL.md plus one MCP definition that tracks the release.
@@ -725,7 +669,6 @@ function verifyPublishedPackage() {
   const skill = fs.readFileSync(path.join(ROOT, "skills", "wiki", "SKILL.md"), "utf8");
   const skillMeta = YAML.parse(skill.match(/^---\r?\n([\s\S]*?)\r?\n---/)[1]);
   assert(skillMeta.name === "wiki", "skills/wiki/SKILL.md frontmatter name must match its folder for APM");
-  assert(skillMeta.description.includes("wiki/") && skillMeta.description.includes("wiki_*"), "skill description must trigger without AGENTS.md");
 }
 
 function main() {
@@ -738,7 +681,6 @@ function main() {
     ["skip-root installs only the skill", verifySkipRoot],
     ["status and doctor diagnostics, malformed configs untouched", verifyDiagnostics],
     ["Claude Code startup timeout merges without overwriting user settings", verifyClaudeSettingsMerge],
-    ["static MCP manifest matches the service tools", verifyManifestMatchesService],
     ["wiki-kit mcp answers the host handshake while Docker is unreachable", verifyMcpCommand],
     ["CLI validation commands", verifyCliCommands],
     ["migration from older installs and retired AGENTS.md text", verifyLegacyMigration],

@@ -969,7 +969,7 @@ function recoveryCommands() {
   );
 }
 
-// Answers initialize, ping and tools/list from the static manifest right away,
+// Answers initialize, ping, tools/list and resources/templates/list from the static manifest right away,
 // starts the container in the background and holds tool calls until it is ready.
 // A call that is still waiting after `warmupTimeoutMs` gets a "warming up" error
 // instead of a host-level timeout; the next call retries a failed warm-up.
@@ -1095,6 +1095,13 @@ function createWarmingHandler(warmUp, writeJson, options = {}) {
     if (!request || Array.isArray(request) || typeof request !== "object") return;
     const hasId = Object.hasOwn(request, "id");
 
+    // The bridge speaks the initialize handshake (it replays it to the service
+    // after warm-up). An error to the 2026-07 server/discover probe makes modern
+    // clients fall back to that handshake at once instead of waiting for Docker.
+    if (request.method === "server/discover" && hasId) {
+      fail(request.id, -32601, "Method not found: use the initialize handshake");
+      return;
+    }
     if (request.method === "initialize") {
       clientInitialize = request;
       clientInitialized = false;
@@ -1104,7 +1111,7 @@ function createWarmingHandler(warmUp, writeJson, options = {}) {
         begin();
         reply(request.id, {
           protocolVersion: negotiate(request.params?.protocolVersion),
-          capabilities: { tools: { listChanged: false } },
+          capabilities: { tools: { listChanged: false }, resources: { listChanged: false } },
           serverInfo: manifest.SERVER_INFO,
           instructions: manifest.INSTRUCTIONS,
         });
@@ -1122,6 +1129,11 @@ function createWarmingHandler(warmUp, writeJson, options = {}) {
     }
     if (request.method === "tools/list" && hasId && !(backend && phase === "ready")) {
       reply(request.id, { tools: manifest.TOOLS });
+      return;
+    }
+    // Templates are static; resources/list names every note, so it waits for the service.
+    if (request.method === "resources/templates/list" && hasId && !(backend && phase === "ready")) {
+      reply(request.id, { resourceTemplates: manifest.RESOURCE_TEMPLATES });
       return;
     }
     // Notifications and client replies have nothing to go to before the service

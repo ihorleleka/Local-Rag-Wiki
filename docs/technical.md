@@ -64,9 +64,11 @@ one-time embedding-model download (~80 MB) happens then.
 ### Startup
 
 Clients such as Claude Code give an MCP server 30 seconds to start by default.
-The runner answers `initialize`, `ping`, and `tools/list` immediately from
-`wiki-manager-manifest.js` and starts or attaches the container in the
-background. Tool calls queue until the container is healthy; a call still
+The runner answers `initialize`, `ping`, `tools/list` and
+`resources/templates/list` immediately from `wiki-manager-manifest.js` (which
+`kb-service/tests/test_manifest_parity.py` keeps equal to what the service
+serves) and starts or attaches the container in the background. Tool calls,
+`resources/list` and `resources/read` queue until the container is healthy; a call still
 waiting after `KB_WARMUP_TIMEOUT_MS` (default 100 s) returns a "warming up" error
 with the recovery command, and the next call retries a failed start. The
 background start waits up to 120 s for a cold container. `KB_LAZY_INIT=0`

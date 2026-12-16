@@ -18,13 +18,11 @@ if str(SRC) not in sys.path:
 class EvaluationTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        # Reuse the lightweight dependency fakes installed by the app tests.
-        try:
-            from tests.test_app import install_fakes
-        except ModuleNotFoundError:
-            from test_app import install_fakes
+        # evaluation imports kb_service.app; load it with the index faked.
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from test_app import load_app_module
 
-        install_fakes()
+        load_app_module()
         sys.modules.pop("kb_service.evaluation", None)
         cls.module = importlib.import_module("kb_service.evaluation")
 

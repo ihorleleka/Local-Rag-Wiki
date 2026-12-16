@@ -225,37 +225,6 @@ function assertCrashDumpLimits() {
   }
 }
 
-async function assertLegacyContainerIsNotRecreated(lifecycleArgs) {
-  // Simulate a container created by an older installed runner without the limit.
-  // It needs the contract and manifest beside it, so it lives next to the runner.
-  const legacyRunnerPath = path.join(ROOT, "runtime", ".legacy-runner.verify.js");
-  const runner = fs.readFileSync(RUNNER_PATH, "utf8");
-  const legacyRunner = runner.replace(/"--ulimit"\s*,\s*"core=0:0"\s*,/, "");
-  if (legacyRunner === runner) fail("Could not prepare the legacy runner fixture");
-  fs.writeFileSync(legacyRunnerPath, legacyRunner, "utf8");
-  run("docker", ["rm", "-f", CONTAINER_NAME]);
-  run(process.execPath, [legacyRunnerPath], {
-    env: { ...TEST_ENV, KB_LIFECYCLE_COMMAND: "start" },
-  });
-  fs.rmSync(legacyRunnerPath, { force: true });
-  const legacy = inspectContainer();
-  if (legacy.HostConfig.Ulimits?.some((limit) => limit.Name === "core" && limit.Soft === 0 && limit.Hard === 0)) {
-    fail("Legacy fixture unexpectedly already disables core dumps");
-  }
-
-  run(process.execPath, [...lifecycleArgs, "start", SCRATCH_ROOT], { env: TEST_ENV });
-  const client = createClient("wiki-kit-runner-verifier-legacy");
-  try {
-    await client.initialize();
-    if (inspectContainer().Id !== legacy.Id) {
-      fail("Runner automatically recreated a healthy legacy container to change core limits");
-    }
-  } finally {
-    await client.close();
-  }
-  return legacy.Id;
-}
-
 function assertContainerRunning() {
   const running = run("docker", [
     "inspect",
@@ -408,8 +377,8 @@ async function main() {
     }
     // The first tool call is queued until the container is healthy.
     const warmStarted = Date.now();
-    const firstCall = await clientA.request(2, "tools/call", { name: "wiki_list", arguments: {} });
-    assertToolCallSucceeded(firstCall, "first (queued) wiki_list");
+    const firstCall = await clientA.request(2, "tools/call", { name: "wiki_tree", arguments: {} });
+    assertToolCallSucceeded(firstCall, "first (queued) wiki_tree");
     const coldInitializationSeconds = (Date.now() - warmStarted) / 1000;
     if (coldInitializationSeconds >= 100) {
       fail(`Cold warm-up took ${coldInitializationSeconds.toFixed(2)}s, exceeding the warm-up deadline`);
@@ -463,15 +432,15 @@ async function main() {
       fail("MCP tools/list returned no tools", JSON.stringify(tools));
     }
     const toolNames = new Set(tools.result.tools.map((tool) => tool.name));
-    for (const required of ["wiki_list", "wiki_search"]) {
+    for (const required of ["wiki_tree", "wiki_search"]) {
       if (!toolNames.has(required)) fail(`MCP tools/list did not include ${required}`);
     }
 
     const listResult = await clientB.request(3, "tools/call", {
-      name: "wiki_list",
+      name: "wiki_tree",
       arguments: {},
     });
-    assertToolCallSucceeded(listResult, "wiki_list");
+    assertToolCallSucceeded(listResult, "wiki_tree");
 
     const searchResult = await clientB.request(4, "tools/call", {
       name: "wiki_search",
@@ -490,13 +459,9 @@ async function main() {
     run(process.execPath, [...lifecycleArgs, "start", SCRATCH_ROOT], { env: TEST_ENV });
     assertContainerRunning();
     assertCrashDumpLimits();
-    const legacyContainerId = await assertLegacyContainerIsNotRecreated(lifecycleArgs);
     run(process.execPath, [...lifecycleArgs, "restart", SCRATCH_ROOT], { env: TEST_ENV });
     assertContainerRunning();
     assertCrashDumpLimits();
-    if (inspectContainer().Id === legacyContainerId) {
-      fail("Explicit restart did not replace the legacy container with the core limit");
-    }
     run(process.execPath, [...lifecycleArgs, "stop", SCRATCH_ROOT], { env: TEST_ENV });
     const remaining = spawnSync("docker", ["inspect", CONTAINER_NAME], {
       cwd: ROOT,

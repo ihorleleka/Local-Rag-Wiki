@@ -54,6 +54,9 @@ You mostly don't need to do anything: agents load the `wiki` skill when a
 decision depends on project knowledge. In Claude Code you can also type `/wiki`;
 other clients use `$wiki`.
 
+Clients that read MCP resources also see every note as `wiki://notes/<path>`,
+plus `wiki://tree` and `wiki://schema`, with no client-specific setup.
+
 Good notes are short (about 60-100 lines) and record what is expensive to
 rediscover from code:
 

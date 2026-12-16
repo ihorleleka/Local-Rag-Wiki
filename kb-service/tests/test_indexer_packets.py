@@ -710,19 +710,16 @@ The Hero owner converts Hero content into rendering models.
         self.assertNotIn("Evidence:", packet.index_text)
 
     def test_capability_fixtures_expose_extended_contract_fields(self) -> None:
-        for source, title in [
-            ("components/component-rendering-core.md", "Component Rendering Core"),
-            ("components/page-grid-areas.md", "Page Grid Areas"),
-        ]:
-            with self.subTest(source=source), TemporaryDirectory() as tmpdir:
-                settings = types.SimpleNamespace(
-                    wiki_root=Path(tmpdir) / "wiki",
-                    kb_root=Path(tmpdir) / "kb",
-                    embedding_model="dummy",
-                    staleness_days=90,
-                )
-                index = self.indexer_module.KnowledgeIndex(settings)
-                body = f"""# {title}
+        source, title = "components/component-rendering-core.md", "Component Rendering Core"
+        with TemporaryDirectory() as tmpdir:
+            settings = types.SimpleNamespace(
+                wiki_root=Path(tmpdir) / "wiki",
+                kb_root=Path(tmpdir) / "kb",
+                embedding_model="dummy",
+                staleness_days=90,
+            )
+            index = self.indexer_module.KnowledgeIndex(settings)
+            body = f"""# {title}
 
 ## Use this when
 Changing capability behavior or ownership.
@@ -766,26 +763,26 @@ This capability has a typed delivery contract.
 ## Retrieval hints
 - capability owner contract
 """
-                packet = index.compile_context_packet(
-                    source,
-                    {"kind": "reference", "last_verified": date.today().isoformat()},
-                    body,
-                )
+            packet = index.compile_context_packet(
+                source,
+                {"kind": "reference", "last_verified": date.today().isoformat()},
+                body,
+            )
 
-                self.assertIsNotNone(packet)
-                assert packet is not None
-                structured = packet.metadata["context_packet"]
-                self.assertEqual(structured["capability_contract"], ["Inputs produce deterministic typed outputs."])
-                self.assertEqual(
-                    structured["architecture_boundaries"],
-                    ["Foundation owns reusable mechanics; features own concrete behavior."],
-                )
-                self.assertEqual(
-                    structured["acceptance_verification"],
-                    ["Run focused capability contract tests."],
-                )
-                self.assertTrue(structured["has_open_questions"])
-                self.assertIn("Capability contract:", packet.index_text)
+            self.assertIsNotNone(packet)
+            assert packet is not None
+            structured = packet.metadata["context_packet"]
+            self.assertEqual(structured["capability_contract"], ["Inputs produce deterministic typed outputs."])
+            self.assertEqual(
+                structured["architecture_boundaries"],
+                ["Foundation owns reusable mechanics; features own concrete behavior."],
+            )
+            self.assertEqual(
+                structured["acceptance_verification"],
+                ["Run focused capability contract tests."],
+            )
+            self.assertTrue(structured["has_open_questions"])
+            self.assertIn("Capability contract:", packet.index_text)
 
     def test_schema_report_requires_core_sections_only_for_capability_shape(self) -> None:
         with TemporaryDirectory() as tmpdir:

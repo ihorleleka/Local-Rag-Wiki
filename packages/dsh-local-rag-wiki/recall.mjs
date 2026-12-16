@@ -64,7 +64,7 @@ function truncate(text, limit) {
 }
 
 function isMiss(text) {
-  return !text || /"miss"\s*:\s*true/.test(text) || /"result_count"\s*:\s*0/.test(text)
+  return !text || /"miss"\s*:\s*true/.test(text)
 }
 
 function parseSearchResponse(text) {
@@ -84,7 +84,7 @@ function meaningfulTerms(text) {
 }
 
 function candidateText(result) {
-  return [result?.source, result?.source_file, result?.abstract, result?.context]
+  return [result?.source, result?.abstract, result?.context]
     .filter(value => typeof value === 'string')
     .join(' ')
 }
@@ -110,13 +110,13 @@ function compactSearchResponse(response, limit) {
     : {}
   const selected = []
   for (const result of results) {
-    const candidate = { results: [...selected, result], diagnostics: { ...diagnostics, result_count: selected.length + 1 } }
+    const candidate = { results: [...selected, result], diagnostics }
     if (JSON.stringify(candidate).length > limit) continue
     selected.push(result)
   }
   if (selected.length === 0) return undefined
   if (selected.length !== results.length) diagnostics.budget_truncated = true
-  const compact = { results: selected, diagnostics: { ...diagnostics, result_count: selected.length } }
+  const compact = { results: selected, diagnostics }
   const serialized = JSON.stringify(compact)
   return serialized.length <= limit ? serialized : undefined
 }

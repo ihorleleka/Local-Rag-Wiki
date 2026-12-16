@@ -26,7 +26,8 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
-      # These tests fake optional/native dependencies; no models or services.
+      # The MCP stack is real; the index (Chroma, models) is faked.
+      - run: python -m pip install fastapi==0.168.1 fastmcp==4.2.10
       - run: python -m unittest discover -s kb-service/tests -p 'test_*.py'
 
   wiki-kit-runner-integration:

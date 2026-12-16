@@ -28,7 +28,7 @@ their prompt instead of making each one search again.
 ## Tools
 
 Managed mode uses the exposed `wiki_*` tools: `wiki_search`, `wiki_read`,
-`wiki_tree`, `wiki_list`, `wiki_schema_report`, `wiki_edit`, `wiki_write`,
+`wiki_tree`, `wiki_schema_report`, `wiki_edit`, `wiki_write`,
 `wiki_capture`, `wiki_delete`, and `wiki_rename`. If `wiki-manager` is configured
 but the tools are missing or failing, tell the user and follow
 [recovery](references/recovery.md); meanwhile read `wiki/` files directly.

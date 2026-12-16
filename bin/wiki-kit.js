@@ -31,7 +31,7 @@ const VSCODE_MANAGED_SETTINGS = {
   "chat.mcp.autostart": "newAndOutdated",
   "chat.mcp.discovery.enabled": { "claude-desktop": true, windsurf: true },
 };
-const CODEX_TOOLS = ["wiki_search", "wiki_read", "wiki_list", "wiki_tree", "wiki_schema_report", "wiki_write", "wiki_capture"];
+const CODEX_TOOLS = ["wiki_search", "wiki_read", "wiki_tree", "wiki_schema_report", "wiki_write", "wiki_capture"];
 const {
   COMPATIBILITY,
   DEFAULT_IMAGE,
@@ -526,13 +526,13 @@ function probeMcpRunner(runnerPath, targetRoot) {
             jsonrpc: "2.0",
             id: 3,
             method: "tools/call",
-            params: { name: "wiki_list", arguments: {} },
+            params: { name: "wiki_tree", arguments: { max_depth: 0 } },
           });
         } else if (message.id === 3) {
           if (message.error || message.result?.isError) {
-            finish({ ok: false, detail: `wiki_list failed: ${line}` });
+            finish({ ok: false, detail: `wiki_tree failed: ${line}` });
           } else {
-            finish({ ok: true, detail: "initialize, tools/list, and read-only wiki_list succeeded" });
+            finish({ ok: true, detail: "initialize, tools/list, and read-only wiki_tree succeeded" });
           }
         }
       }
@@ -1451,13 +1451,13 @@ async function runSearch(options) {
     return;
   }
   for (const item of payload.results || []) {
-    const source = item.source || item.source_file || item.packet?.source || "unknown";
+    const source = item.source || item.packet?.source || "unknown";
     console.log(`${source}  (score ${item.relevance_score ?? "?"})`);
     const text = item.abstract || item.packet?.summary || item.context || "";
     if (text) console.log(`  ${String(text).trim().replace(/\s+/g, " ").slice(0, 240)}`);
   }
   const diagnostics = payload.diagnostics || {};
-  console.log(`${diagnostics.result_count ?? 0} result(s)${diagnostics.message ? `: ${diagnostics.message}` : ""}`);
+  console.log(`${(payload.results || []).length} result(s)${diagnostics.message ? `: ${diagnostics.message}` : ""}`);
 }
 
 function run(options) {
