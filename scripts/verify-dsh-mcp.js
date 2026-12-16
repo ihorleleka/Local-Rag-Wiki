@@ -21,7 +21,7 @@ function writeConfig(workspace, relative, content) {
   return file
 }
 
-const WIKI_ARGS = ['-y', '@ihorleleka/wiki-kit@0.5.1', 'mcp']
+const WIKI_ARGS = ['-y', '@ihorleleka/wiki-kit@0.5.2', 'mcp']
 
 function mcpJson(entry, extraServers = {}) {
   return JSON.stringify({ mcpServers: { ...extraServers, ...(entry === undefined ? {} : { 'wiki-manager': entry }) } })
