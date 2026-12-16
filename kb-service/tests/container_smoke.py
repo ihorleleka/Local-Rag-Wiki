@@ -10,19 +10,18 @@ import sys
 
 
 ROOT = Path(__file__).resolve().parents[2]
-CONTRACT_PATH = ROOT / "runtime" / "wiki-manager-contract.js"
+RUNTIME = ROOT / "runtime"
+
+
+def load_js(module: str, export: str):
+    """Read an export of the runner's shared contract or static manifest."""
+    script = f"console.log(JSON.stringify(require(process.argv[1]).{export}));"
+    output = subprocess.check_output(["node", "-e", script, str(RUNTIME / module)], text=True)
+    return json.loads(output)
 
 
 def release_contract() -> dict:
-    """Load release expectations from the shared wiki-kit/container contract."""
-    script = (
-        "const { COMPATIBILITY } = require(process.argv[1]); "
-        "console.log(JSON.stringify(COMPATIBILITY));"
-    )
-    output = subprocess.check_output(
-        ["node", "-e", script, str(CONTRACT_PATH)], text=True
-    )
-    return json.loads(output)
+    return load_js("wiki-manager-contract.js", "COMPATIBILITY")
 
 
 def decode_response(response: http.client.HTTPResponse) -> dict:
@@ -84,8 +83,10 @@ def main() -> None:
         },
     )
     assert initialized.get("result", {}).get("serverInfo"), initialized
+    # The runner answers initialize from its manifest while the container warms up.
     instructions = initialized["result"].get("instructions", "")
-    assert "search is advisory" in instructions and len(instructions) <= 512, initialized
+    assert instructions == load_js("wiki-manager-manifest.js", "INSTRUCTIONS"), initialized
+    assert len(instructions) <= 512, initialized
     post(port, {"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}}, session)
 
     tools, session = post(port, {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}, session)
@@ -107,7 +108,17 @@ def main() -> None:
         session,
     )
     assert not searched.get("error") and not searched.get("result", {}).get("isError"), searched
-    print(f"container-smoke: health, version, initialize, instructions, {len(expected_tools)} tools, search ok")
+
+    listed, _ = post(port, {"jsonrpc": "2.0", "id": 4, "method": "resources/list", "params": {}}, session)
+    uris = [resource["uri"] for resource in listed["result"]["resources"]]
+    notes = [uri for uri in uris if uri.startswith("wiki://notes/")]
+    assert "wiki://tree" in uris and "wiki://schema" in uris and notes, uris
+    read, _ = post(port, {"jsonrpc": "2.0", "id": 5, "method": "resources/read", "params": {"uri": notes[0]}}, session)
+    assert read["result"]["contents"][0]["text"], read
+    print(
+        f"container-smoke: health, version, initialize, instructions, {len(expected_tools)} tools, "
+        f"search, {len(notes)} note resources ok"
+    )
 
 
 if __name__ == "__main__":

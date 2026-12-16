@@ -4,6 +4,7 @@ import hashlib
 import json
 import logging
 import threading
+import contextlib
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from importlib.metadata import PackageNotFoundError, version
@@ -740,13 +741,15 @@ def create_app(*, defer_index_build: bool = False):
         """Lists every indexed note as its own resource, so file-style clients can enumerate them."""
 
         async def _list_resources(self):
-            if defer_index_build and not index.is_ready:
-                # The MCP server lists components while it starts and must come
-                # up before the index does; a client's listing waits instead, so
-                # a client that lists once never sees an empty wiki.
-                if not mcp_runtime["running"]:
-                    return []
-                await index.wait_ready()
+            # The MCP server lists components while it starts and must come up
+            # before a deferred index does. A client's listing instead waits for
+            # the first indexing pass (notes come from its manifest), so a client
+            # that lists once never sees an empty wiki.
+            if defer_index_build and not index.is_ready and not mcp_runtime["running"]:
+                return []
+            if startup_task is not None and not startup_task.done():
+                with contextlib.suppress(Exception):
+                    await asyncio.shield(startup_task)
             paths = await asyncio.to_thread(index.list_docs)
             return [
                 FunctionResource.from_function(

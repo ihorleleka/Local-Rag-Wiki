@@ -228,6 +228,33 @@ class ResourceTests(AppTestCase):
 
         self.assertIn("wiki://notes/wiki/page.md", self.run_with_client(app, body))
 
+    def test_resources_list_on_a_fresh_index_waits_for_the_first_indexing_pass(self) -> None:
+        release = threading.Event()
+
+        class FreshIndex(DummyKnowledgeIndex):
+            def __init__(self, settings):
+                super().__init__(settings)
+                self.indexed = {}
+
+            def reindex(self):
+                release.wait(5)
+                self.indexed = dict(self.docs)
+                return super().reindex()
+
+            def list_docs(self):
+                return sorted(self.indexed)
+
+        app = self.create_app(FreshIndex)
+
+        async def body(client):
+            listing = asyncio.create_task(client.list_resources())
+            await asyncio.sleep(0.1)
+            self.assertFalse(listing.done(), "a listing before the first index pass waits for it")
+            release.set()
+            return {str(r.uri) for r in await asyncio.wait_for(listing, 5)}
+
+        self.assertIn("wiki://notes/wiki/page.md", self.run_with_client(app, body))
+
     def test_note_uris_are_percent_encoded_and_readable(self) -> None:
         app = self.create_app()
         DummyKnowledgeIndex.last_instance.docs["My Note #1.md"] = "# One"
