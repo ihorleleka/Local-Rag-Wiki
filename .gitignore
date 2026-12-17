@@ -52,3 +52,7 @@ $RECYCLE.BIN/
 # Node package installation
 node_modules/
 runtime/.legacy-runner.verify.js
+
+### Agent planning workspace (local only)
+docs/superpowers/
+.superpowers/

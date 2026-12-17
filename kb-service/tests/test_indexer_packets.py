@@ -2,13 +2,13 @@ from __future__ import annotations
 
 import importlib
 import os
+import sqlite3
 import sys
 import types
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from threading import Barrier
 from unittest.mock import Mock, patch
 
@@ -17,6 +17,10 @@ ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
+
+sys.path.insert(0, str(ROOT / "tests"))
+from support_tmp import TemporaryDirectory  # noqa: E402
+from kb_service.store import STORE_VERSION, IndexStore  # noqa: E402
 
 
 class DummyCollection:
@@ -47,6 +51,9 @@ class DummyClient:
 
     def get_or_create_collection(self, *args, **kwargs):
         return DummyCollection()
+
+    def list_collections(self):
+        return []
 
 
 class DummyProvider:
@@ -85,6 +92,16 @@ def install_fakes():
     embeddings_module = types.ModuleType("kb_service.embeddings")
     embeddings_module.OnnxMiniLmProvider = DummyProvider
     sys.modules["kb_service.embeddings"] = embeddings_module
+
+
+def _yaml_frontmatter(raw: str):
+    """Real YAML frontmatter parsing; the module-wide frontmatter fake ignores headers."""
+    import yaml
+
+    if not raw.startswith("---\n"):
+        return types.SimpleNamespace(content=raw, metadata={})
+    _, header, body = raw.split("---\n", 2)
+    return types.SimpleNamespace(content=body, metadata=yaml.safe_load(header) or {})
 
 
 class ContextPacketTests(unittest.TestCase):
@@ -450,6 +467,49 @@ Covers the scheduler retry path only; queue consumers not audited.
             )
             self.assertEqual(explicit_conflict["status"], "conflict")
             self.assertEqual(explicit_conflict["reason"], "destination_exists")
+
+    def test_graph_follows_index_revision(self) -> None:
+        with TemporaryDirectory() as tmpdir:
+            wiki_root = Path(tmpdir) / "wiki"
+            wiki_root.mkdir()
+            (wiki_root / "a.md").write_text(
+                "---\nrelations:\n  - depends_on: b.md\n---\n# A\n\n## Summary\n\nA.\n", encoding="utf-8"
+            )
+            (wiki_root / "b.md").write_text("# B\n\n## Summary\n\nB.\n", encoding="utf-8")
+            settings = types.SimpleNamespace(
+                wiki_root=wiki_root,
+                kb_root=Path(tmpdir) / "kb",
+                embedding_model="dummy",
+                staleness_days=90,
+                chunk_tokens=32,
+            )
+            index = self.indexer_module.KnowledgeIndex(settings)
+            with patch.object(self.indexer_module.frontmatter, "loads", side_effect=_yaml_frontmatter):
+                index.reindex()
+                graph = index.graph()
+                self.assertIn(
+                    {"source": "a.md", "type": "depends_on", "target": "b.md", "target_type": "note"},
+                    graph["edges"],
+                )
+                self.assertEqual(graph["dangling"], [])
+                self.assertEqual(
+                    index.relations_for("a.md")["out"],
+                    [{"type": "depends_on", "target": "b.md", "target_type": "note"}],
+                )
+                self.assertEqual(
+                    index.relations_for("b.md")["in"], [{"type": "depends_on", "source": "a.md"}]
+                )
+                self.assertIs(index.graph(), graph)
+                with patch.object(index, "_read_manifest", wraps=index._read_manifest) as read_manifest:
+                    self.assertIs(index.graph(), graph)
+                    read_manifest.assert_not_called()
+
+                (wiki_root / "b.md").unlink()
+                index.reindex()
+                self.assertEqual(
+                    index.graph()["dangling"],
+                    [{"source": "a.md", "type": "depends_on", "target": "b.md"}],
+                )
 
     def test_tree_reports_navigable_structure_from_manifest(self) -> None:
         with TemporaryDirectory() as tmpdir:
@@ -921,6 +981,58 @@ Use typed packets.
         self.assertIn("missing_last_verified", issue_codes)
         self.assertIn("broken_wiki_link", issue_codes)
 
+    def _schema_report_for(self, notes: dict[str, str]) -> dict:
+        with TemporaryDirectory() as tmpdir:
+            wiki_root = Path(tmpdir) / "wiki"
+            wiki_root.mkdir()
+            for name, text in notes.items():
+                (wiki_root / name).write_text(text, encoding="utf-8")
+            settings = types.SimpleNamespace(
+                wiki_root=wiki_root,
+                kb_root=Path(tmpdir) / "kb",
+                embedding_model="dummy",
+                staleness_days=90,
+            )
+            index = self.indexer_module.KnowledgeIndex(settings)
+            with patch.object(self.indexer_module.frontmatter, "loads", side_effect=_yaml_frontmatter):
+                return index.schema_report()
+
+    def test_schema_report_flags_relation_problems(self) -> None:
+        report = self._schema_report_for(
+            {
+                "a.md": (
+                    "---\nid: a\nkind: decision\nstatus: active\napplies_to: [sso]\n"
+                    "relations:\n  - depends_on: b\n  - owns: sso\n  - affects: missing.md\n"
+                    "  - implements: a.md\n  - relies_on: b.md\n---\n\n## Decision\nUse it.\n"
+                ),
+                "b.md": "---\nid: b\nkind: decision\nstatus: active\n---\n\n## Decision\nUse it.\n",
+            }
+        )
+        files = {f["source_file"]: f for f in report["files"]}
+        a_issues = {i["code"]: i["message"] for i in files["a.md"]["issues"]}
+        self.assertIn("dangling_relation", a_issues)
+        self.assertIn("missing.md", a_issues["dangling_relation"])
+        self.assertIn("self_relation", a_issues)
+        self.assertIn("unknown_relation_type", a_issues)
+        self.assertEqual(files["a.md"]["broken_relations"], ["missing.md"])
+        self.assertEqual(len(files["a.md"]["relations"]), 4)
+        self.assertEqual(files["b.md"]["relations"], [])
+        relation_codes = {"malformed_relations", "unknown_relation_type", "dangling_relation", "self_relation"}
+        self.assertFalse(relation_codes & {i["code"] for i in files["b.md"]["issues"]})
+        self.assertEqual(report["summary"]["relation_count"], 4)
+
+    def test_schema_report_malformed_relations_do_not_break_the_note(self) -> None:
+        report = self._schema_report_for(
+            {
+                "a.md": "---\nid: a\nkind: decision\nstatus: active\nrelations: sso\n---\n\n## Decision\nUse it.\n",
+            }
+        )
+        entry = report["files"][0]
+        codes = [i["code"] for i in entry["issues"]]
+        self.assertEqual(codes.count("malformed_relations"), 1)
+        self.assertTrue(entry["packet_compiled"])
+        self.assertEqual(report["summary"]["relation_count"], 0)
+
     def test_schema_report_tracks_pending_age_stale_rules_and_info_hints(self) -> None:
         from kb_service.evidence import EvidenceAnchor, EvidenceReport
 
@@ -1340,18 +1452,20 @@ class WikiPathSafetyTests(unittest.TestCase):
             self.assertEqual(index.read_doc("owner.md")["content"], "original")
             self.assertEqual(list(wiki_root.glob(".owner.md.*.tmp")), [])
 
-    def test_interrupted_manifest_replace_leaves_valid_original(self) -> None:
+    def test_failed_manifest_write_leaves_valid_original(self) -> None:
         with TemporaryDirectory() as tmpdir:
             index, _ = self.make_index(Path(tmpdir))
             index._write_manifest({"files": {"first.md": {"hash": "one"}}})
             original = index._read_manifest()
 
-            with patch("kb_service.atomic_io.os.replace", side_effect=OSError("simulated interruption")):
-                with self.assertRaises(OSError):
-                    index._write_manifest({"files": {"second.md": {"hash": "two"}}})
+            with self.assertRaises(Exception):
+                index._write_manifest(
+                    {"files": {"second.md": {"hash": "two"}}},
+                    {"second.md": [("second.md::chunk::0", object(), "")]},
+                )
 
             self.assertEqual(index._read_manifest(), original)
-            self.assertEqual(list(index.manifest_path.parent.glob(".manifest.json.*.tmp")), [])
+            self.assertFalse((index.settings.kb_root / "manifest.json").exists())
 
     def test_index_revision_ignores_manifest_timestamp_churn(self) -> None:
         with TemporaryDirectory() as tmpdir:
@@ -1362,6 +1476,61 @@ class WikiPathSafetyTests(unittest.TestCase):
             index._write_manifest({"files": files})
 
             self.assertEqual(index.index_revision(), first)
+
+    def test_reindex_writes_keyword_rows_incrementally(self) -> None:
+        with TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            wiki_root = root / "wiki"
+            wiki_root.mkdir()
+            settings = types.SimpleNamespace(
+                wiki_root=wiki_root,
+                kb_root=root / "kb",
+                embedding_model="dummy",
+                staleness_days=90,
+                chunk_tokens=32,
+                top_k=3,
+                max_top_k=5,
+                min_relevance=0.35,
+                merge_adjacent_window=0,
+            )
+            index = self.indexer_module.KnowledgeIndex(settings)
+            index.write_doc("alpha.md", "# Alpha\n\nAlpha unique_alpha details.\n")
+            index.write_doc("beta.md", "# Beta\n\nBeta unique_beta details.\n")
+            index.reindex()
+
+            def rows_by_source() -> dict[str, list[tuple[int, str]]]:
+                with index.store.snapshot() as conn:
+                    return {
+                        source: conn.execute(
+                            "SELECT rowid, terms FROM lexical WHERE source_file = ? ORDER BY rowid",
+                            (source,),
+                        ).fetchall()
+                        for source in ("alpha.md", "beta.md")
+                    }
+
+            before = rows_by_source()
+            self.assertTrue(before["alpha.md"] and before["beta.md"])
+            self.assertTrue(
+                any(record_id.startswith("beta.md::") for record_id in
+                    [r[0] for r in index.store._conn().execute("SELECT record_id FROM lexical").fetchall()])
+            )
+
+            (wiki_root / "beta.md").write_text("# Beta\n\nBeta changed unique_gamma.\n", encoding="utf-8")
+            with patch.object(index.collection, "get", wraps=index.collection.get) as get_calls:
+                index.reindex()
+                index.search("unique_gamma")
+                self.assertFalse(
+                    [call for call in get_calls.call_args_list if not call.kwargs.get("ids")]
+                )
+
+            after = rows_by_source()
+            self.assertEqual(after["alpha.md"], before["alpha.md"])
+            self.assertNotEqual(after["beta.md"], before["beta.md"])
+            self.assertIn("unique_gamma", after["beta.md"][0][1] + " ".join(t for _, t in after["beta.md"]))
+
+            index.delete_doc("beta.md")
+            index.reindex()
+            self.assertEqual(rows_by_source()["beta.md"], [])
 
     def test_rejects_traversal_prefix_sibling_and_absolute_paths(self) -> None:
         with TemporaryDirectory() as tmpdir:
@@ -1444,6 +1613,232 @@ class WikiPathSafetyTests(unittest.TestCase):
             self.assertTrue(index.collection.delete_calls)
 
 
+class MemoryCollection:
+    def __init__(self):
+        self.records = {}
+
+    def add(self, ids, embeddings=None, documents=None, metadatas=None):
+        for position, record_id in enumerate(ids):
+            self.records[record_id] = (documents[position], metadatas[position])
+
+    def delete(self, ids):
+        for record_id in ids:
+            self.records.pop(record_id, None)
+
+    def get(self, **kwargs):
+        return {"ids": [], "documents": [], "metadatas": []}
+
+    def count(self):
+        return len(self.records)
+
+
+class MemoryClient:
+    """Stateful Chroma stand-in that persists collections across KnowledgeIndex instances."""
+
+    def __init__(self):
+        self.collections = {}
+
+    def get_or_create_collection(self, name, **kwargs):
+        return self.collections.setdefault(name, MemoryCollection())
+
+    def list_collections(self):
+        return list(self.collections)
+
+    def delete_collection(self, name):
+        del self.collections[name]
+
+
+class StoreUpgradeTests(unittest.TestCase):
+    def setUp(self) -> None:
+        install_fakes()
+        sys.modules.pop("kb_service.indexer", None)
+        self.indexer_module = importlib.import_module("kb_service.indexer")
+        self.client = MemoryClient()
+        patcher = patch.object(
+            self.indexer_module.chromadb, "PersistentClient", lambda path: self.client
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def make_settings(self, root: Path):
+        wiki_root = root / "wiki"
+        wiki_root.mkdir(exist_ok=True)
+        return types.SimpleNamespace(
+            wiki_root=wiki_root,
+            kb_root=root / "kb",
+            embedding_model="dummy",
+            staleness_days=90,
+            chunk_tokens=32,
+        )
+
+    def test_upgrade_from_json_manifest_rebuilds_cleanly(self) -> None:
+        with TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            settings = self.make_settings(root)
+            (settings.wiki_root / "current.md").write_text("# Current\n\nBody.\n", encoding="utf-8")
+            settings.kb_root.mkdir()
+            (settings.kb_root / "manifest.json").write_text(
+                '{"files": {"gone.md": {"chunk_ids": ["gone-1"]}}}', encoding="utf-8"
+            )
+            self.client.get_or_create_collection("wiki_chunks").add(
+                ids=["gone-1"], documents=["orphan"], metadatas=[{"source_file": "gone.md"}]
+            )
+
+            index = self.indexer_module.KnowledgeIndex(settings)
+            index.reindex()
+
+            self.assertFalse((settings.kb_root / "manifest.json").exists())
+            self.assertEqual(index.store.store_version(), STORE_VERSION)
+            collection = self.client.collections["wiki_chunks"]
+            self.assertNotIn("gone-1", collection.records)
+            self.assertTrue(collection.records)
+            self.assertEqual(
+                {meta["source_file"] for _, meta in collection.records.values()},
+                {"current.md"},
+            )
+            index.close()
+
+    def test_store_version_mismatch_resets(self) -> None:
+        with TemporaryDirectory() as tmpdir:
+            settings = self.make_settings(Path(tmpdir))
+            first = self.indexer_module.KnowledgeIndex(settings)
+            first.store.write_manifest({"files": {"old.md": {"chunk_ids": ["old-1"]}}})
+            first.store._conn().execute("UPDATE meta SET value='0' WHERE key='store_version'")
+            self.client.get_or_create_collection("wiki_chunks").add(
+                ids=["old-1"], documents=["stale"], metadatas=[{"source_file": "old.md"}]
+            )
+            first.close()
+
+            second = self.indexer_module.KnowledgeIndex(settings)
+
+            self.assertEqual(second.store.store_version(), STORE_VERSION)
+            self.assertEqual(second._read_manifest()["files"], {})
+            self.assertEqual(self.client.collections["wiki_chunks"].count(), 0)
+            second.close()
+
+    def test_failed_collection_drop_aborts_upgrade_without_reset(self) -> None:
+        with TemporaryDirectory() as tmpdir:
+            settings = self.make_settings(Path(tmpdir))
+            settings.kb_root.mkdir()
+            (settings.kb_root / "manifest.json").write_text('{"files": {}}', encoding="utf-8")
+            self.client.get_or_create_collection("wiki_chunks")
+            self.client.delete_collection = Mock(side_effect=RuntimeError("disk I/O error"))
+
+            with self.assertRaisesRegex(RuntimeError, "disk I/O error"):
+                self.indexer_module.KnowledgeIndex(settings)
+
+            self.assertTrue((settings.kb_root / "manifest.json").exists())
+            probe = IndexStore(settings.kb_root / "index.db")
+            try:
+                self.assertIsNone(probe.store_version())
+            finally:
+                probe.close()
+
+    def test_damaged_index_db_is_quarantined_and_rebuilt(self) -> None:
+        with TemporaryDirectory() as tmpdir:
+            settings = self.make_settings(Path(tmpdir))
+            settings.kb_root.mkdir()
+            (settings.kb_root / "index.db").write_bytes(b"this is not a sqlite database" * 100)
+            self.client.get_or_create_collection("wiki_chunks").add(
+                ids=["old-1"], documents=["stale"], metadatas=[{"source_file": "old.md"}]
+            )
+
+            index = self.indexer_module.KnowledgeIndex(settings)
+
+            self.assertEqual(index.store.store_version(), STORE_VERSION)
+            self.assertEqual(index._read_manifest()["files"], {})
+            self.assertEqual(self.client.collections["wiki_chunks"].count(), 0)
+            names = sorted(p.name for p in settings.kb_root.iterdir())
+            self.assertTrue(any(n.startswith("index.db.corrupt-") for n in names), names)
+            index.close()
+
+    def test_locked_index_db_is_not_quarantined(self) -> None:
+        with TemporaryDirectory() as tmpdir:
+            settings = self.make_settings(Path(tmpdir))
+            settings.kb_root.mkdir()
+            db = settings.kb_root / "index.db"
+            self.client.get_or_create_collection("wiki_chunks").add(
+                ids=["keep-1"], documents=["kept"], metadatas=[{"source_file": "keep.md"}]
+            )
+            locked = sqlite3.OperationalError("database is locked")
+            locked.sqlite_errorcode = sqlite3.SQLITE_BUSY
+
+            with patch.object(IndexStore, "store_version", side_effect=locked):
+                with self.assertRaisesRegex(sqlite3.OperationalError, "database is locked"):
+                    self.indexer_module.KnowledgeIndex(settings)
+
+            self.assertEqual(self.client.collections["wiki_chunks"].count(), 1)
+            self.assertFalse(any(".corrupt-" in p.name for p in settings.kb_root.iterdir()))
+
+    def test_matching_store_version_keeps_existing_index(self) -> None:
+        with TemporaryDirectory() as tmpdir:
+            settings = self.make_settings(Path(tmpdir))
+            first = self.indexer_module.KnowledgeIndex(settings)
+            first.store.write_manifest({"files": {"kept.md": {"chunk_ids": ["kept-1"]}}})
+            self.client.get_or_create_collection("wiki_chunks").add(
+                ids=["kept-1"], documents=["kept"], metadatas=[{"source_file": "kept.md"}]
+            )
+            first.close()
+
+            second = self.indexer_module.KnowledgeIndex(settings)
+
+            self.assertIn("kept.md", second._read_manifest()["files"])
+            self.assertEqual(self.client.collections["wiki_chunks"].count(), 1)
+            second.close()
+
+    def test_close_is_idempotent(self) -> None:
+        with TemporaryDirectory() as tmpdir:
+            index = self.indexer_module.KnowledgeIndex(self.make_settings(Path(tmpdir)))
+            index.close()
+            index.close()
+
+
+try:
+    import chromadb as _real_chromadb  # noqa: F401  (may be shadowed by fakes; checked below)
+    _REAL_CHROMA = hasattr(_real_chromadb, "__file__")
+except ImportError:
+    _REAL_CHROMA = False
+
+
+@unittest.skipUnless(_REAL_CHROMA, "chromadb is not installed")
+class RealChromaUpgradeTests(unittest.TestCase):
+    def test_upgrade_drops_orphans_in_a_real_persistent_collection(self) -> None:
+        install_fakes()
+        sys.modules["chromadb"] = _real_chromadb  # keep the embedding fake, use real Chroma
+        self.addCleanup(install_fakes)
+        sys.modules.pop("kb_service.indexer", None)
+        indexer_module = importlib.import_module("kb_service.indexer")
+        with TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            wiki_root = root / "wiki"
+            wiki_root.mkdir()
+            (wiki_root / "current.md").write_text("# Current\n\nBody.\n", encoding="utf-8")
+            kb_root = root / "kb"
+            kb_root.mkdir()
+            (kb_root / "manifest.json").write_text('{"files": {}}', encoding="utf-8")
+            seed = _real_chromadb.PersistentClient(path=str(kb_root / "chroma"))
+            seeded = seed.get_or_create_collection("wiki_chunks", metadata={"hnsw:space": "cosine"})
+            seeded.add(
+                ids=["gone-1"], embeddings=[[0.0] * 384], documents=["orphan"],
+                metadatas=[{"source_file": "gone.md"}],
+            )
+            del seeded, seed
+            settings = types.SimpleNamespace(
+                wiki_root=wiki_root, kb_root=kb_root, embedding_model="dummy",
+                staleness_days=90, chunk_tokens=32,
+            )
+            index = indexer_module.KnowledgeIndex(settings)
+            index.provider.embed = lambda texts: [[0.1] * 384 for _ in texts]
+            index.reindex()
+            stored = index.collection.get(include=["metadatas"])
+            index.close()
+
+            self.assertFalse((kb_root / "manifest.json").exists())
+            self.assertNotIn("gone-1", stored["ids"])
+            self.assertTrue(stored["ids"])
+            self.assertEqual({m["source_file"] for m in stored["metadatas"]}, {"current.md"})
+
+
 class VectorStoreRecoveryTests(unittest.TestCase):
     def setUp(self) -> None:
         install_fakes()
@@ -1455,8 +1850,7 @@ class VectorStoreRecoveryTests(unittest.TestCase):
         index.client = Mock()
         index.client.get_or_create_collection.return_value = Mock()
         index.collection = Mock()
-        index._lexical_cache = {"stale": True}
-        index._write_manifest = Mock()
+        index.store = Mock()
         return index
 
     def test_hnsw_compaction_failure_resets_derived_collection_then_retries_once(self) -> None:
@@ -1473,8 +1867,7 @@ class VectorStoreRecoveryTests(unittest.TestCase):
         index.client.get_or_create_collection.assert_called_once_with(
             "wiki_chunks", metadata={"hnsw:space": "cosine"}
         )
-        index._write_manifest.assert_called_once_with({"files": {}})
-        self.assertIsNone(index._lexical_cache)
+        index.store.reset.assert_called_once_with()
         self.assertEqual(index._reindex_unlocked.call_count, 2)
 
     def test_unrelated_error_is_not_treated_as_vector_store_corruption(self) -> None:

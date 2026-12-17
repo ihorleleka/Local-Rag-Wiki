@@ -16,7 +16,7 @@ and do not redefine policy, ownership, or product behavior without authority.
 
 ## Note Shape
 
-Frontmatter (all fields required except `applies_to`):
+Frontmatter (all fields required except `applies_to` and `relations`):
 
 ```yaml
 ---
@@ -27,8 +27,18 @@ status: active
 last_verified: YYYY-MM-DD
 applies_to:
   - component-or-domain
+relations:
+  - depends_on: other-note.md
 ---
 ```
+
+`relations` is an optional list of single-key maps `<type>: <target>`. Types:
+`depends_on` (needs the target to hold), `implements` (realizes the target rule
+or decision), `owns` (is the owning note for the target), `supersedes`
+(replaces the target), `affects` (changes behavior of the target). A target is
+a note path (`.md` optional) or an `applies_to` value of another note;
+anything else is dangling. Targets are trimmed and case-sensitive, and
+duplicates collapse to one edge. Add only relations a reader would act on.
 
 Required `##` sections by `kind`; a note missing them still indexes but is
 reported as incomplete:
@@ -95,5 +105,7 @@ silent aging misleads. Set `last_verified` only after checking the claim.
 
 When asked to audit, sample real questions and check that the right owner comes
 first, that pending notes are resolved, and that error-level schema findings are
-fixed. Warnings and info findings are prompts for judgment, not a cleanup quota.
+fixed. Relation warnings (`malformed_relations`, `unknown_relation_type`,
+`dangling_relation`, `self_relation`) mean a relation is ignored or points
+nowhere; fix or drop it. Warnings and info findings are prompts for judgment, not a cleanup quota.
 Report proposed fixes separately from applied ones.

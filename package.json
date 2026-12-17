@@ -1,6 +1,6 @@
 {
   "name": "@ihorleleka/wiki-kit",
-  "version": "0.5.2",
+  "version": "0.6.0",
   "description": "MCP server, skill and installer that give coding agents a governed per-repository Markdown wiki with semantic retrieval.",
   "repository": {
     "type": "git",

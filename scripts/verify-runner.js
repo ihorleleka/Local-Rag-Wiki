@@ -26,6 +26,8 @@ const TEST_ENV = {
   KB_CONTAINER_NAME: CONTAINER_NAME,
   KB_VOLUME,
   HF_CACHE_VOLUME,
+  // Set to a non-default value so the run proves it reaches the container.
+  KB_RESOURCE_PAGE_SIZE: "75",
 };
 
 function fail(message, details = "") {
@@ -86,6 +88,8 @@ function prepareInstall() {
     "--force",
     "--skip-docker",
   ]);
+  // The installer leaves wiki/ to the container; the startup probe needs it now.
+  fs.mkdirSync(path.join(SCRATCH_ROOT, "wiki"), { recursive: true });
 }
 
 function assertNetworkExposureGuard() {
@@ -225,6 +229,13 @@ function assertCrashDumpLimits() {
   }
 }
 
+function assertServiceSettingsForwarded() {
+  const env = inspectContainer().Config.Env || [];
+  if (!env.includes("KB_RESOURCE_PAGE_SIZE=75")) {
+    fail("KB_RESOURCE_PAGE_SIZE from the client environment did not reach the container", JSON.stringify(env));
+  }
+}
+
 function assertContainerRunning() {
   const running = run("docker", [
     "inspect",
@@ -235,16 +246,17 @@ function assertContainerRunning() {
   if (running !== "true") fail(`Expected ${CONTAINER_NAME} to be running`);
 }
 
-function createClient(name, mode = "ndjson") {
+function createClient(name, mode = "ndjson", extraEnv = {}) {
   const child = spawn(process.execPath, [RUNNER_PATH], {
     cwd: SCRATCH_ROOT,
-    env: TEST_ENV,
+    env: { ...TEST_ENV, ...extraEnv },
     stdio: ["pipe", "pipe", "pipe"],
     windowsHide: true,
   });
   let stderr = "";
   let stdoutBuffer = "";
   const pending = new Map();
+  const notifications = [];
 
   child.stderr.on("data", (chunk) => {
     stderr += chunk.toString("utf8");
@@ -272,6 +284,10 @@ function createClient(name, mode = "ndjson") {
       try {
         message = JSON.parse(line);
       } catch {
+        continue;
+      }
+      if (message.method && message.id === undefined) {
+        notifications.push(message);
         continue;
       }
       const waiter = pending.get(message.id);
@@ -341,12 +357,226 @@ function createClient(name, mode = "ndjson") {
     if (exitCode !== 0) fail(`${name} exited with ${exitCode}`, stderr);
   }
 
-  return { request, initialize, close };
+  return { request, initialize, close, notifications };
 }
 
 function assertToolCallSucceeded(response, toolName) {
   if (response.error || !response.result || response.result.isError) {
     fail(`${toolName} failed`, JSON.stringify(response));
+  }
+}
+
+async function waitForNotification(client, method, uri, timeoutMs = 20000) {
+  const matches = (n) => n.method === method && (uri === undefined || n.params?.uri === uri);
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const index = client.notifications.findIndex(matches);
+    if (index !== -1) return client.notifications.splice(index, 1)[0];
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  fail(
+    `No ${method}${uri ? ` for ${uri}` : ""} within ${timeoutMs}ms`,
+    JSON.stringify(client.notifications)
+  );
+}
+
+async function listResourceUris(client, nextId) {
+  const uris = [];
+  let cursor;
+  do {
+    const response = await client.request(nextId(), "resources/list", cursor ? { cursor } : {});
+    if (response.error || !Array.isArray(response.result?.resources)) {
+      fail("resources/list failed", JSON.stringify(response));
+    }
+    uris.push(...response.result.resources.map((resource) => resource.uri));
+    cursor = response.result.nextCursor;
+  } while (cursor);
+  return uris;
+}
+
+async function assertResourceRefresh() {
+  const noticeUri = "wiki://notes/refresh-check.md";
+  const client = createClient("wiki-kit-runner-verifier-notices", "ndjson", {
+    KB_CHANGE_POLL_MS: "500",
+  });
+  let id = 1;
+  const nextId = () => ++id;
+  const call = async (name, args) => {
+    const response = await client.request(nextId(), "tools/call", { name, arguments: args });
+    assertToolCallSucceeded(response, name);
+  };
+  const subscribe = async (uri) => {
+    const response = await client.request(nextId(), "resources/subscribe", { uri });
+    if (response.error) fail(`resources/subscribe ${uri} failed`, JSON.stringify(response));
+  };
+  try {
+    await client.initialize();
+    // Make sure the service is ready (and the bridge's baseline poll has run).
+    await call("wiki_tree", {});
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    if ((await listResourceUris(client, nextId)).includes(noticeUri)) {
+      fail("refresh-check.md existed before the refresh check");
+    }
+    await subscribe("wiki://tree");
+    const today = new Date().toISOString().slice(0, 10);
+    await call("wiki_write", {
+      path: "refresh-check.md",
+      content: [
+        "---",
+        "id: refresh-check",
+        "kind: reference",
+        "scope: project-specific",
+        "status: active",
+        `last_verified: ${today}`,
+        "---",
+        "# Refresh check",
+        "",
+        "## Use this when",
+        "Verifying resource change notices.",
+        "",
+        "## Summary",
+        "Temporary note for the runner verifier.",
+        "",
+        "## Key facts",
+        "- Created by verify-runner.",
+        "",
+        "## Evidence",
+        "- scripts/verify-runner.js",
+        "",
+        "## Retrieval hints",
+        "refresh check",
+        "",
+      ].join("\n"),
+    });
+    await waitForNotification(client, "notifications/resources/list_changed");
+    await waitForNotification(client, "notifications/resources/updated", "wiki://tree");
+    if (!(await listResourceUris(client, nextId)).includes(noticeUri)) {
+      fail(`resources/list did not include ${noticeUri} after wiki_write`);
+    }
+    await subscribe(noticeUri);
+    await call("wiki_edit", {
+      path: "refresh-check.md",
+      old_text: "Created by verify-runner.",
+      new_text: "Edited by verify-runner.",
+    });
+    await waitForNotification(client, "notifications/resources/updated", noticeUri);
+    await call("wiki_delete", { path: "refresh-check.md" });
+    await waitForNotification(client, "notifications/resources/list_changed");
+    if ((await listResourceUris(client, nextId)).includes(noticeUri)) {
+      fail(`resources/list still included ${noticeUri} after wiki_delete`);
+    }
+  } finally {
+    await client.close().catch(() => {});
+  }
+}
+
+function graphNote(id, relationLines, appliesTo) {
+  const today = new Date().toISOString().slice(0, 10);
+  return [
+    "---",
+    `id: ${id}`,
+    "kind: reference",
+    "scope: project-specific",
+    "status: active",
+    `last_verified: ${today}`,
+    ...(appliesTo ? ["applies_to:", `  - ${appliesTo}`] : []),
+    ...(relationLines.length ? ["relations:", ...relationLines.map((line) => `  - ${line}`)] : []),
+    "---",
+    `# ${id}`,
+    "",
+    "## Use this when",
+    "Verifying the knowledge graph.",
+    "",
+    "## Summary",
+    "Temporary note for the runner verifier.",
+    "",
+    "## Key facts",
+    "- Created by verify-runner.",
+    "",
+    "## Evidence",
+    "- scripts/verify-runner.js",
+    "",
+    "## Retrieval hints",
+    "graph check",
+    "",
+  ].join("\n");
+}
+
+async function assertGraph() {
+  const client = createClient("wiki-kit-runner-verifier-graph", "ndjson", {
+    KB_CHANGE_POLL_MS: "500",
+  });
+  let id = 1;
+  const nextId = () => ++id;
+  const call = async (name, args) => {
+    const response = await client.request(nextId(), "tools/call", { name, arguments: args });
+    assertToolCallSucceeded(response, name);
+    return response;
+  };
+  const readGraph = async () => {
+    const response = await client.request(nextId(), "resources/read", { uri: "wiki://graph" });
+    const text = response.result?.contents?.[0]?.text;
+    if (response.error || !text) fail("resources/read wiki://graph failed", JSON.stringify(response));
+    return JSON.parse(text);
+  };
+  const created = [];
+  try {
+    await client.initialize();
+    await call("wiki_tree", {});
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    const response = await client.request(nextId(), "resources/subscribe", { uri: "wiki://graph" });
+    if (response.error) fail("resources/subscribe wiki://graph failed", JSON.stringify(response));
+
+    created.push("graph-check-b.md");
+    await call("wiki_write", { path: "graph-check-b.md", content: graphNote("graph-check-b", [], "graph-check-entity") });
+    await waitForNotification(client, "notifications/resources/updated", "wiki://graph");
+    created.push("graph-check-a.md");
+    await call("wiki_write", {
+      path: "graph-check-a.md",
+      content: graphNote("graph-check-a", ["depends_on: graph-check-b", "owns: graph-check-entity"]),
+    });
+    await waitForNotification(client, "notifications/resources/updated", "wiki://graph");
+
+    const graph = await readGraph();
+    for (const key of ["nodes", "edges", "dangling", "counts"]) {
+      if (!(key in graph)) fail(`wiki://graph did not include ${key}`, JSON.stringify(graph));
+    }
+    const hasEdge = (type, target, targetType) =>
+      graph.edges.some(
+        (edge) =>
+          edge.source === "graph-check-a.md" &&
+          edge.type === type &&
+          edge.target === target &&
+          edge.target_type === targetType
+      );
+    if (!hasEdge("depends_on", "graph-check-b.md", "note")) {
+      fail("wiki://graph is missing the depends_on edge", JSON.stringify(graph.edges));
+    }
+    if (!hasEdge("owns", "graph-check-entity", "entity")) {
+      fail("wiki://graph is missing the owns edge to the entity", JSON.stringify(graph.edges));
+    }
+
+    const searched = await call("wiki_search", { query: "graph check temporary note", top_k: 10, relations: true });
+    const payload =
+      searched.result.structuredContent ?? JSON.parse(searched.result.content?.[0]?.text ?? "{}");
+    const item = (payload.results ?? []).find((result) => result.source === "graph-check-a.md");
+    const out = item?.relations?.out ?? [];
+    if (!out.some((edge) => edge.type === "depends_on" && edge.target === "graph-check-b.md")) {
+      fail("wiki_search relations did not include the depends_on edge", JSON.stringify(payload).slice(0, 2000));
+    }
+
+    client.notifications.length = 0;
+    await call("wiki_edit", {
+      path: "graph-check-a.md",
+      old_text: "Created by verify-runner.",
+      new_text: "Edited by verify-runner.",
+    });
+    await waitForNotification(client, "notifications/resources/updated", "wiki://graph");
+  } finally {
+    for (const path of created.reverse()) {
+      await call("wiki_delete", { path }).catch(() => {});
+    }
+    await client.close().catch(() => {});
   }
 }
 
@@ -390,6 +620,7 @@ async function main() {
     }
     assertRepositoryMountIsReadOnly();
     assertCrashDumpLimits();
+    assertServiceSettingsForwarded();
     const originalContainerId = inspectContainer().Id;
     const status = run(
       process.execPath,
@@ -451,6 +682,10 @@ async function main() {
     await clientB.close();
     assertContainerRunning();
 
+    await assertResourceRefresh();
+    await assertGraph();
+    assertContainerRunning();
+
     if (inspectContainer().Id !== originalContainerId) {
       fail("Runner recreated the healthy shared container while attaching clients");
     }
@@ -472,7 +707,7 @@ async function main() {
     if (remaining.status === 0) fail("wiki-kit stop left the repository container present");
 
     console.log(
-      `verify-runner: ok (${binding.HostIp}:${binding.HostPort}, handshake ${handshakeSeconds.toFixed(2)}s, cold warm-up ${coldInitializationSeconds.toFixed(2)}s, two clients, lifecycle commands)`
+      `verify-runner: ok (${binding.HostIp}:${binding.HostPort}, handshake ${handshakeSeconds.toFixed(2)}s, cold warm-up ${coldInitializationSeconds.toFixed(2)}s, two clients, resource refresh notices, lifecycle commands)`
     );
   } finally {
     await clientA.close().catch(() => {});

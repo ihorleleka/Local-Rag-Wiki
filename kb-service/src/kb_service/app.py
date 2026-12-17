@@ -17,8 +17,10 @@ from fastmcp import FastMCP
 from fastmcp.resources import FunctionResource
 from fastmcp.server.providers import Provider
 
+from .change_log import NOTE_URI_PREFIX, ChangeLog, diff_note_hashes
 from .contract import INDEX_SCHEMA_VERSION, MCP_TOOL_CONTRACT_VERSION
 from .deferred_index import DeferredKnowledgeIndex
+from .graph import relations_for as graph_relations_for
 from .indexer import KnowledgeIndex
 from .settings import Settings
 from .vector_store_safety import ensure_vector_store_is_safe
@@ -37,7 +39,6 @@ LOGGER = logging.getLogger(__name__)
 READ_ONLY = {"readOnlyHint": True, "openWorldHint": False}
 ADDITIVE = {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}
 DESTRUCTIVE = {"readOnlyHint": False, "destructiveHint": True, "openWorldHint": False}
-NOTE_URI_PREFIX = "wiki://notes/"
 PACKET_RESPONSE_MAX_BYTES = 3800
 PACKET_FIELD_PRIORITY = (
     "kind",
@@ -85,8 +86,9 @@ PACKET_FIELD_PRIORITY = (
 class IndexMutationCoordinator:
     """Coalesces index requests behind one worker and records observable state."""
 
-    def __init__(self, index: KnowledgeIndex) -> None:
+    def __init__(self, index: KnowledgeIndex, change_log: ChangeLog | None = None) -> None:
         self.index = index
+        self.change_log = change_log if change_log is not None else ChangeLog()
         self._request_event = asyncio.Event()
         self._condition = asyncio.Condition()
         self._worker_task: asyncio.Task | None = None
@@ -171,7 +173,7 @@ class IndexMutationCoordinator:
                     self.progress_processed = processed
                     self.progress_total = total
 
-                def mutate_index() -> dict[str, Any]:
+                def run_reindex() -> dict[str, Any]:
                     kwargs = {
                         "cancel_event": self._active_cancel,
                         "progress_callback": progress,
@@ -187,7 +189,16 @@ class IndexMutationCoordinator:
                             return self.index.reindex_paths(run_paths)
                         return self.index.reindex()
 
-                detail = await asyncio.to_thread(mutate_index)
+                def mutate_index() -> tuple[dict[str, Any], list[tuple[str, str]]]:
+                    # Snapshots stay out of ``detail``: it feeds the revision hash.
+                    track = hasattr(self.index, "note_hashes")
+                    before = self.index.note_hashes() if track else {}
+                    detail = run_reindex()
+                    after = self.index.note_hashes() if track else {}
+                    return detail, diff_note_hashes(before, after)
+
+                detail, note_changes = await asyncio.to_thread(mutate_index)
+                self.change_log.record(note_changes)
                 revision_source = json.dumps(detail, sort_keys=True, default=str)
                 if hasattr(self.index, "index_revision"):
                     self.indexed_revision = self.index.index_revision()
@@ -456,11 +467,15 @@ def create_app(*, defer_index_build: bool = False):
     watcher_task = None
     startup_task = None
     mcp_runtime: dict[str, bool] = {"running": False}
-    coordinator = IndexMutationCoordinator(index)
+    coordinator = IndexMutationCoordinator(index, ChangeLog())
     audit_coordinator = SchemaAuditCoordinator(index, settings, coordinator)
     watch_state: dict[str, Any] = {"signature": {}}
 
-    mcp = FastMCP("repo-knowledge", instructions=MCP_INSTRUCTIONS)
+    mcp = FastMCP(
+        "repo-knowledge",
+        instructions=MCP_INSTRUCTIONS,
+        list_page_size=settings.resource_page_size,
+    )
 
     async def watcher_loop():
         if defer_index_build:
@@ -521,6 +536,7 @@ def create_app(*, defer_index_build: bool = False):
 
     app = FastAPI(title="Repository Knowledge Service", lifespan=lifespan, redirect_slashes=False)
     app.state.mcp = mcp
+    app.state.coordinator = coordinator
 
     @app.get(settings.health_path)
     async def health():
@@ -547,6 +563,10 @@ def create_app(*, defer_index_build: bool = False):
             },
         )
 
+    @app.get("/changes")
+    async def changes(since: int = 0, epoch: str | None = None):
+        return coordinator.change_log.since(since, epoch)
+
     @app.get("/version")
     async def version_info():
         return {
@@ -563,10 +583,12 @@ def create_app(*, defer_index_build: bool = False):
         include_inactive: bool = False,
         depth: Literal["abstract", "packet"] = "packet",
         path_prefix: str | None = None,
+        relations: bool = False,
     ) -> dict[str, Any]:
-        """Search wiki notes, including pending investigations (unverified). depth='abstract' returns one-line summaries with trust signals; 'packet' returns compact context packets; wiki_read returns the full note. path_prefix scopes to a subtree; include_inactive adds deprecated/superseded notes."""
+        """Search wiki notes, including pending investigations (unverified). depth='abstract' returns one-line summaries with trust signals; 'packet' returns compact context packets; wiki_read returns the full note. path_prefix scopes to a subtree; include_inactive adds deprecated/superseded notes; relations adds each result's declared links (out/in)."""
         scope = path_prefix.strip() if isinstance(path_prefix, str) and path_prefix.strip() else None
         results = []
+        graph = index.graph() if relations else None
         for r in index.search(query, top_k, include_inactive, path_prefix=scope):
             record_type = getattr(r, "record_type", "chunk")
             packet = getattr(r, "context_packet", None)
@@ -617,6 +639,8 @@ def create_app(*, defer_index_build: bool = False):
                         "relevance_score": r.score,
                         "context": r.context,
                     }
+            if graph is not None:
+                item["relations"] = graph_relations_for(graph, r.source_file)
             results.append(item)
         diagnostics = {
             "miss": len(results) == 0,
@@ -740,6 +764,11 @@ def create_app(*, defer_index_build: bool = False):
     class WikiNotesProvider(Provider):
         """Lists every indexed note as its own resource, so file-style clients can enumerate them."""
 
+        def __init__(self) -> None:
+            super().__init__()
+            self._cache_key: tuple[int, str] | None = None
+            self._cached: list[FunctionResource] = []
+
         async def _list_resources(self):
             # The MCP server lists components while it starts and must come up
             # before a deferred index does. A client's listing instead waits for
@@ -750,8 +779,15 @@ def create_app(*, defer_index_build: bool = False):
             if startup_task is not None and not startup_task.done():
                 with contextlib.suppress(Exception):
                     await asyncio.shield(startup_task)
+            # Rebuilt only when an indexing pass has completed since the last
+            # listing. Generation 0 means nothing has been indexed yet, so the
+            # listing follows the files and is never cached.
+            generation = coordinator.snapshot()["completed_generation"]
+            key = (generation, coordinator.indexed_revision)
+            if generation and key == self._cache_key:
+                return list(self._cached)
             paths = await asyncio.to_thread(index.list_docs)
-            return [
+            resources = [
                 FunctionResource.from_function(
                     lambda path=path: read_note(path),
                     uri=NOTE_URI_PREFIX + quote(path, safe="/"),
@@ -760,6 +796,8 @@ def create_app(*, defer_index_build: bool = False):
                 )
                 for path in paths
             ]
+            self._cache_key, self._cached = key, resources
+            return list(resources)
 
     def read_note(path: str) -> str:
         return index.read_doc(path)["content"]
@@ -781,6 +819,11 @@ def create_app(*, defer_index_build: bool = False):
         """The last wiki schema audit; audit.stale means a refresh is pending."""
         audit_coordinator.schedule_refresh()
         return audit_coordinator.snapshot()
+
+    @mcp.resource("wiki://graph", name="wiki_graph", mime_type="application/json")
+    def wiki_graph_resource() -> dict[str, Any]:
+        """Relations between notes and entities: nodes, edges and dangling targets."""
+        return index.graph()
 
     mcp_app = mcp.http_app(path="/")
 

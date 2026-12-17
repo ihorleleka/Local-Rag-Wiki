@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import sqlite3
 import threading
 import logging
 import fnmatch
@@ -17,9 +18,12 @@ import frontmatter
 from .embeddings import OnnxMiniLmProvider
 from .atomic_io import atomic_write_text
 from .contract import INDEX_SCHEMA_VERSION
+from .graph import build_graph, entity_values, parse_relations, relations_for as _graph_relations_for, resolve_target
 from .evidence import EvidenceInspector, EvidenceReport, declared_evidence_report
-from .lexical import BM25Index, is_identifier_like
+from .lexical import is_identifier_like, lexical_terms
 from .reranker import load_reranker
+from .vector_store_safety import _INDEX_DATABASE_FILES, _has_collection, _quarantine
+from .store import STORE_VERSION, IndexStore
 from .settings import Settings
 from .text_utils import (
     extract_links,
@@ -405,17 +409,69 @@ class KnowledgeIndex:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         self.settings.kb_root.mkdir(parents=True, exist_ok=True)
-        self.manifest_path = self.settings.kb_root / "manifest.json"
+        self.store = IndexStore(self.settings.kb_root / "index.db")
         self.client = chromadb.PersistentClient(path=str(self.settings.kb_root / "chroma"))
+        try:
+            self._upgrade_store_if_needed()
+        except BaseException:
+            self.store.close()
+            raise
         self.collection = self.client.get_or_create_collection("wiki_chunks", metadata={"hnsw:space": "cosine"})
         self.provider = OnnxMiniLmProvider(settings.embedding_model)
         # Document mutations are serialized within this service process so
         # generated capture paths cannot race. Filesystem replacement provides
         # atomic visibility to external readers.
         self._document_mutation_lock = threading.RLock()
-        self._lexical_cache: dict[str, Any] | None = None
         self._evidence_inspector: EvidenceInspector | None = None
+        self._graph_cache: tuple[str, dict[str, Any]] | None = None
+        self._graph_lock = threading.Lock()
         self.reranker = load_reranker(settings)
+
+    def _upgrade_store_if_needed(self) -> None:
+        """Start from a clean slate when the store is new or from another version.
+
+        A missing or mismatched ``store_version`` means the manifest and the
+        Chroma collection cannot be trusted to agree (for example a schema-7
+        volume with ``manifest.json``), so both derived stores are discarded and
+        the next reindex rebuilds everything.
+        """
+        try:
+            version = self.store.store_version()
+        except sqlite3.DatabaseError as error:
+            # Lock, I/O, permission and read-only errors leave a healthy file in
+            # place; only a corrupt or non-database file is worth a rebuild.
+            code = getattr(error, "sqlite_errorcode", 0) & 0xFF
+            if code not in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB):
+                raise
+            self._quarantine_damaged_store(error)
+            version = None
+        if version == STORE_VERSION:
+            return
+        # A failed drop must abort before the store is reset, or the next start
+        # would see a fresh store next to orphaned vectors.
+        if _has_collection(self.client, "wiki_chunks"):
+            self.client.delete_collection("wiki_chunks")
+        (self.settings.kb_root / "manifest.json").unlink(missing_ok=True)
+        self.store.reset()
+
+    def _quarantine_damaged_store(self, error: Exception) -> None:
+        """Set aside an unreadable index.db so the normal upgrade path rebuilds it."""
+        self.store.close()
+        suffix = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        moved = [
+            _quarantine(self.settings.kb_root / name, suffix)
+            for name in _INDEX_DATABASE_FILES
+        ]
+        LOGGER.warning(
+            "index.db is unreadable (%s); quarantined %s and rebuilding",
+            error,
+            ", ".join(str(path) for path in moved if path is not None),
+        )
+        self.store = IndexStore(self.settings.kb_root / "index.db")
+
+    def close(self) -> None:
+        """Release the store's SQLite connections; safe to call more than once."""
+        self.store.close()
 
     def _get_evidence_inspector(self) -> EvidenceInspector:
         if self._evidence_inspector is None:
@@ -428,26 +484,22 @@ class KnowledgeIndex:
         return self._evidence_inspector
 
     def _read_manifest(self) -> dict[str, Any]:
-        if not self.manifest_path.exists():
-            return {"files": {}, "updated_utc": None}
-        return json.loads(self.manifest_path.read_text(encoding="utf-8"))
+        manifest = self.store.read_manifest()
+        manifest.pop("revision", None)
+        return manifest
 
-    def _write_manifest(self, manifest: dict[str, Any]) -> None:
-        manifest["updated_utc"] = datetime.now(timezone.utc).isoformat()
-        atomic_write_text(
-            self.manifest_path,
-            json.dumps(manifest, indent=2, default=self._json_default) + "\n",
+    def _write_manifest(
+        self,
+        manifest: dict[str, Any],
+        lexical_updates: dict[str, list[tuple[str, str, str]]] | None = None,
+    ) -> None:
+        self.store.write_manifest(
+            {key: value for key, value in manifest.items() if key != "revision"},
+            lexical_updates,
         )
 
     def index_revision(self) -> str:
-        manifest = self._read_manifest()
-        canonical_files = json.dumps(
-            manifest.get("files", {}),
-            sort_keys=True,
-            separators=(",", ":"),
-            default=self._json_default,
-        )
-        return sha256_text(canonical_files)
+        return self.store.revision()
 
     @staticmethod
     def _json_default(value: Any) -> str:
@@ -835,6 +887,11 @@ class KnowledgeIndex:
                 }
             )
 
+        entities: set[str] = set()
+        for record in records:
+            entities.update(entity_values(record["metadata"]))
+        relation_count = 0
+
         files: list[dict[str, Any]] = []
         by_kind: dict[str, int] = {}
         by_status: dict[str, int] = {}
@@ -926,6 +983,26 @@ class KnowledgeIndex:
                 )
             for link in record["broken_links"]:
                 add_issue("warning", "broken_wiki_link", f"wiki link target not found: {link}")
+            relations, relation_problems = parse_relations(record["metadata"])
+            for code, message in relation_problems:
+                add_issue("warning", code, message)
+            broken_relations: list[str] = []
+            for relation in relations:
+                resolved = resolve_target(relation.target, indexed_paths, entities)
+                if resolved is None:
+                    broken_relations.append(relation.target)
+                    add_issue(
+                        "warning",
+                        "dangling_relation",
+                        f"{relation.type} target not found: {relation.target}",
+                    )
+                elif resolved == ("note", record["source_file"]):
+                    add_issue(
+                        "warning",
+                        "self_relation",
+                        f"{relation.type} relation points at the note itself: {relation.target}",
+                    )
+            relation_count += len(relations)
             if evidence_report.missing_targets:
                 sample = ", ".join(evidence_report.missing_targets[:4])
                 remainder = len(evidence_report.missing_targets) - 4
@@ -990,6 +1067,8 @@ class KnowledgeIndex:
                     "missing_capability_sections": missing_capability_sections,
                     "links": record["links"],
                     "broken_links": record["broken_links"],
+                    "relations": [{"type": r.type, "target": r.target} for r in relations],
+                    "broken_relations": broken_relations,
                     "evidence_summary": evidence_report.summary(),
                     "evidence_anchors": [anchor.snapshot() for anchor in evidence_report.anchors],
                     "issues": issues,
@@ -1008,6 +1087,7 @@ class KnowledgeIndex:
                 "files_with_issues": files_with_issues,
                 "files_with_errors": files_with_errors,
                 "issue_count": issue_count,
+                "relation_count": relation_count,
                 "by_severity": by_severity,
                 "by_kind": dict(sorted(by_kind.items())),
                 "by_status": dict(sorted(by_status.items())),
@@ -1031,8 +1111,7 @@ class KnowledgeIndex:
         self.collection = self.client.get_or_create_collection(
             "wiki_chunks", metadata={"hnsw:space": "cosine"}
         )
-        self._lexical_cache = None
-        self._write_manifest({"files": {}})
+        self.store.reset()
 
     def _reindex_with_recovery(
         self,
@@ -1169,6 +1248,7 @@ class KnowledgeIndex:
         current: dict[str, Any] = dict(prev) if target_paths is not None else {}
         changed = 0
         removed = 0
+        removed_paths: set[str] = set()
         evidence_inspector = self._get_evidence_inspector()
 
         all_paths = [str(path).replace("\\", "/") for path in relative_md_paths(self.settings.wiki_root)]
@@ -1189,6 +1269,7 @@ class KnowledgeIndex:
             if ids:
                 self.collection.delete(ids=ids)
             current.pop(prev_path, None)
+            removed_paths.add(prev_path)
             removed += 1
             processed += 1
             if progress_callback:
@@ -1210,6 +1291,7 @@ class KnowledgeIndex:
                 if ids:
                     self.collection.delete(ids=ids)
                 current.pop(rel, None)
+                removed_paths.add(rel)
                 removed += 1
                 processed += 1
                 if progress_callback:
@@ -1270,7 +1352,7 @@ class KnowledgeIndex:
                         "chunk_id": "packet",
                         "record_type": "packet",
                         "section_rank": SECTION_PRIORITY["packet"],
-                        "note_status": str(parsed.metadata.get("status", "") or ""),
+                        "note_status": str(parsed.metadata.get("status", "") or "").strip().lower(),
                         "context_packet": json.dumps(
                             packet.metadata["context_packet"],
                             default=self._json_default,
@@ -1293,7 +1375,7 @@ class KnowledgeIndex:
                     "content_hash": digest,
                     "record_type": "chunk",
                     "section_rank": SECTION_PRIORITY["raw"],
-                    "note_status": str(parsed.metadata.get("status", "") or ""),
+                    "note_status": str(parsed.metadata.get("status", "") or "").strip().lower(),
                     "heading_path": " > ".join(chunk.heading_path),
                     "section_id": chunk.section_id,
                 }
@@ -1331,10 +1413,19 @@ class KnowledgeIndex:
             )
 
         manifest["files"] = current
-        self._write_manifest(manifest)
-        # The lexical BM25 index is derived from the collection; drop the cache so
-        # the next search rebuilds it in lockstep with the vector store.
-        self._lexical_cache = None
+        # Keyword rows are built from the texts given to Chroma and committed
+        # with the manifest, so both stay in lockstep with the vector store.
+        lexical_updates: dict[str, list[tuple[str, str, str]]] = {
+            path: [] for path in removed_paths
+        }
+        for rel, _, ids, texts, metadatas in pending:
+            lexical_updates[rel] = [
+                (record_id, " ".join(lexical_terms(text)), str(meta.get("note_status", "")))
+                for record_id, text, meta in zip(ids, texts, metadatas)
+            ]
+        self._write_manifest(manifest, lexical_updates)
+        # Warm the note graph here, on the worker thread, so readers hit the cache.
+        self.graph()
         return {
             "changed": changed,
             "removed": removed,
@@ -1488,55 +1579,32 @@ class KnowledgeIndex:
         ]
         return reordered + tail
 
-    def _ensure_lexical_index(self) -> dict[str, Any]:
-        if self._lexical_cache is not None:
-            return self._lexical_cache
-        try:
-            fetched = self.collection.get(include=["documents", "metadatas"])
-        except Exception:
-            fetched = {}
-        ids = fetched.get("ids", []) or []
-        docs = fetched.get("documents", []) or []
-        metas = fetched.get("metadatas", []) or []
-        documents: list[tuple[str, str]] = []
-        meta_map: dict[str, dict[str, Any]] = {}
-        doc_map: dict[str, str] = {}
-        for position, doc_id in enumerate(ids):
-            text = docs[position] if position < len(docs) else ""
-            meta = metas[position] if position < len(metas) else {}
-            if not isinstance(meta, dict):
-                meta = {}
-            text = text or ""
-            documents.append((doc_id, text))
-            meta_map[doc_id] = meta
-            doc_map[doc_id] = text
-        cache = {
-            "bm25": BM25Index.build(documents),
-            "meta": meta_map,
-            "doc": doc_map,
-        }
-        self._lexical_cache = cache
-        return cache
-
     def _lexical_search(
         self,
         query: str,
         limit: int,
-        scope: str,
-    ) -> list[tuple[str, float, list[str], dict[str, Any], str]]:
-        cache = self._ensure_lexical_index()
-        bm25: BM25Index = cache["bm25"]
-        if not len(bm25):
-            return []
-        hits = bm25.search(query, limit)
-        results: list[tuple[str, float, list[str], dict[str, Any], str]] = []
-        for doc_id, norm, matched in hits:
-            meta = cache["meta"].get(doc_id, {})
-            source_file = str(meta.get("source_file", ""))
-            if scope and not _path_within_scope(source_file, scope):
-                continue
-            results.append((doc_id, norm, matched, meta, cache["doc"].get(doc_id, "")))
-        return results
+        source_files: list[str] | None,
+        exclude_statuses: set[str],
+    ) -> list[tuple[str, float, set[str]]]:
+        return self.store.lexical_search(
+            list(dict.fromkeys(lexical_terms(query))),
+            limit,
+            source_files=source_files,
+            exclude_statuses=exclude_statuses,
+        )
+
+    @staticmethod
+    def _chroma_where(
+        source_files: list[str] | None, exclude_statuses: set[str]
+    ) -> dict[str, Any] | None:
+        clauses: list[dict[str, Any]] = []
+        if source_files is not None:
+            clauses.append({"source_file": {"$in": list(source_files)}})
+        if exclude_statuses:
+            clauses.append({"note_status": {"$nin": sorted(exclude_statuses)}})
+        if not clauses:
+            return None
+        return clauses[0] if len(clauses) == 1 else {"$and": clauses}
 
     def _candidate_from_metadata(
         self,
@@ -1589,19 +1657,35 @@ class KnowledgeIndex:
     ) -> list[SearchResult]:
         requested_k = top_k if top_k is not None and top_k > 0 else self.settings.top_k
         k = min(requested_k, int(getattr(self.settings, "max_top_k", 20)))
+        scope = _normalise_path_prefix(path_prefix)
+        # Scope and status filters run inside Chroma and the keyword index so the
+        # candidate windows hold only eligible records. A scope that covers the
+        # whole wiki needs no source filter; one that matches nothing is a miss.
+        scope_files: list[str] | None = None
+        if scope:
+            manifest_paths = self.store.note_paths()
+            matched_paths = sorted(p for p in manifest_paths if _path_within_scope(p, scope))
+            if not matched_paths:
+                return []
+            if len(matched_paths) < len(manifest_paths):
+                scope_files = matched_paths
+        excluded_statuses = set() if include_inactive else set(INACTIVE_NOTE_STATUSES)
         vector = self.provider.embed([query])[0]
-        res = self.collection.query(
-            query_embeddings=[vector],
-            n_results=min(max(k * 3, k), 60),
-            include=["documents", "metadatas", "distances"],
-        )
+        query_args: dict[str, Any] = {
+            "query_embeddings": [vector],
+            "n_results": min(max(k * 3, k), 60),
+            "include": ["documents", "metadatas", "distances"],
+        }
+        where = self._chroma_where(scope_files, excluded_statuses)
+        if where is not None:
+            query_args["where"] = where
+        res = self.collection.query(**query_args)
 
         ids = res.get("ids", [[]])[0]
         docs = res.get("documents", [[]])[0]
         metas = res.get("metadatas", [[]])[0]
         distances = res.get("distances", [[]])[0]
 
-        scope = _normalise_path_prefix(path_prefix)
         candidates_by_id: dict[str, SearchCandidate] = {}
         dense_order: list[str] = []
         for i, chunk_id in enumerate(ids):
@@ -1646,7 +1730,8 @@ class KnowledgeIndex:
             self._lexical_search(
                 query,
                 int(getattr(self.settings, "lexical_candidates", 50)),
-                scope,
+                scope_files,
+                excluded_statuses,
             )
             if hybrid_enabled
             else []
@@ -1662,7 +1747,8 @@ class KnowledgeIndex:
             )
         else:
             lexical_min_score = float(getattr(self.settings, "lexical_min_score", 0.35))
-            for lex_rank, (doc_id, norm, matched, meta, doc_text) in enumerate(lexical_hits):
+            admitted: list[tuple[int, str, float]] = []
+            for lex_rank, (doc_id, norm, matched) in enumerate(lexical_hits):
                 existing = candidates_by_id.get(doc_id)
                 if existing is not None:
                     existing.lexical_rank = lex_rank
@@ -1676,10 +1762,33 @@ class KnowledgeIndex:
                     continue
                 if len(matched) < 2 and not any(is_identifier_like(term) for term in matched):
                     continue
-                candidate = self._candidate_from_metadata(doc_id, meta, doc_text)
-                candidate.lexical_rank = lex_rank
-                candidate.lexical_score = norm
-                candidates_by_id[doc_id] = candidate
+                admitted.append((lex_rank, doc_id, norm))
+            if admitted:
+                fetched = self.collection.get(
+                    ids=[doc_id for _, doc_id, _ in admitted],
+                    include=["documents", "metadatas"],
+                )
+                fetched_docs = fetched.get("documents") or []
+                fetched_metas = fetched.get("metadatas") or []
+                by_id = {
+                    fetched_id: (
+                        fetched_metas[pos] if pos < len(fetched_metas) else {},
+                        fetched_docs[pos] if pos < len(fetched_docs) else "",
+                    )
+                    for pos, fetched_id in enumerate(fetched.get("ids") or [])
+                }
+                for lex_rank, doc_id, norm in admitted:
+                    if doc_id not in by_id:
+                        continue
+                    meta, doc_text = by_id[doc_id]
+                    candidate = self._candidate_from_metadata(
+                        doc_id, meta if isinstance(meta, dict) else {}, doc_text or ""
+                    )
+                    if scope and not _path_within_scope(candidate.source_file, scope):
+                        continue
+                    candidate.lexical_rank = lex_rank
+                    candidate.lexical_score = norm
+                    candidates_by_id[doc_id] = candidate
 
             rrf_k = int(getattr(self.settings, "rrf_k", 60))
             dense_weight = float(getattr(self.settings, "dense_weight", 1.0))
@@ -1780,6 +1889,10 @@ class KnowledgeIndex:
         manifest = self._read_manifest()
         return sorted(manifest.get("files", {}).keys())
 
+    def note_hashes(self) -> dict[str, str]:
+        manifest = self._read_manifest()
+        return {path: str(record.get("hash", "")) for path, record in manifest.get("files", {}).items()}
+
     def wiki_signature(self) -> dict[str, list[int]]:
         """Cheap filesystem fingerprint of every wiki note (mtime + size).
 
@@ -1821,6 +1934,24 @@ class KnowledgeIndex:
             "freshness_state": freshness_state,
             "evidence_summary": record.get("evidence_summary", ""),
         }
+
+    def graph(self) -> dict[str, Any]:
+        """Return the note and entity relation graph, cached per manifest change."""
+        with self._graph_lock:
+            if self._graph_cache is not None and self._graph_cache[0] == self.store.revision():
+                return self._graph_cache[1]
+            manifest = self.store.read_manifest()
+            stamp = manifest["revision"]
+            files = manifest.get("files", {})
+            graph = build_graph(
+                {rel: (record.get("frontmatter") or {}) for rel, record in files.items()}
+            )
+            self._graph_cache = (stamp, graph)
+            return graph
+
+    def relations_for(self, path: str) -> dict[str, list[dict[str, Any]]]:
+        """Outgoing and inbound relations of one note, from the cached graph."""
+        return _graph_relations_for(self.graph(), path)
 
     def tree(
         self,

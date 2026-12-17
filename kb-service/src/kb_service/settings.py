@@ -38,6 +38,7 @@ class Settings:
     # Age warnings matter only for kinds whose silent aging misleads agents.
     staleness_kinds: frozenset[str] = frozenset({"rule", "decision"})
     pending_max_days: int = 7
+    resource_page_size: int = 200
 
     @staticmethod
     def load() -> "Settings":
@@ -87,4 +88,5 @@ class Settings:
                 if kind.strip()
             ),
             pending_max_days=max(1, int(os.getenv("KB_PENDING_MAX_DAYS", "7"))),
+            resource_page_size=max(50, int(os.getenv("KB_RESOURCE_PAGE_SIZE", "200"))),
         )

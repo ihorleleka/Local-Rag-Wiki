@@ -12,6 +12,7 @@ from pathlib import Path
 LOGGER = logging.getLogger(__name__)
 _PROBE_ARGUMENT = "--probe-vector-store"
 _PROBE_TIMEOUT_SECONDS = 30
+_INDEX_DATABASE_FILES = ("index.db", "index.db-wal", "index.db-shm")
 _VECTOR_DIMENSIONS = 384  # all-MiniLM-L6-v2, the sole supported embedding model
 
 
@@ -56,6 +57,7 @@ def quarantine_vector_store(settings) -> list[Path]:
     quarantined = [
         _quarantine(root / "chroma", suffix),
         _quarantine(root / "manifest.json", suffix),
+        *(_quarantine(root / name, suffix) for name in _INDEX_DATABASE_FILES),
     ]
     return [path for path in quarantined if path is not None]
 

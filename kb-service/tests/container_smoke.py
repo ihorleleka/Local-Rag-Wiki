@@ -112,12 +112,15 @@ def main() -> None:
     listed, _ = post(port, {"jsonrpc": "2.0", "id": 4, "method": "resources/list", "params": {}}, session)
     uris = [resource["uri"] for resource in listed["result"]["resources"]]
     notes = [uri for uri in uris if uri.startswith("wiki://notes/")]
-    assert "wiki://tree" in uris and "wiki://schema" in uris and notes, uris
+    assert "wiki://tree" in uris and "wiki://schema" in uris and "wiki://graph" in uris and notes, uris
     read, _ = post(port, {"jsonrpc": "2.0", "id": 5, "method": "resources/read", "params": {"uri": notes[0]}}, session)
     assert read["result"]["contents"][0]["text"], read
+    graph, _ = post(port, {"jsonrpc": "2.0", "id": 6, "method": "resources/read", "params": {"uri": "wiki://graph"}}, session)
+    graph_body = json.loads(graph["result"]["contents"][0]["text"])
+    assert {"nodes", "edges", "dangling", "counts"} <= set(graph_body), graph_body
     print(
         f"container-smoke: health, version, initialize, instructions, {len(expected_tools)} tools, "
-        f"search, {len(notes)} note resources ok"
+        f"search, {len(notes)} note resources, graph ok"
     )
 
 

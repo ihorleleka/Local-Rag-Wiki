@@ -1,16 +1,19 @@
 from __future__ import annotations
 
 import importlib
+import importlib.util
 import sys
 import types
 import unittest
 from pathlib import Path
-from tempfile import TemporaryDirectory
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
+
+sys.path.insert(0, str(ROOT / "tests"))
+from support_tmp import TemporaryDirectory  # noqa: E402
 
 
 class StatefulCollection:
@@ -20,6 +23,7 @@ class StatefulCollection:
         self.records: dict[str, dict] = {}
         self.dense_ids: list[str] = []
         self.dense_distance = 0.2
+        self.query_calls: list[dict] = []
 
     def add(self, ids, embeddings=None, documents=None, metadatas=None):
         for position, doc_id in enumerate(ids):
@@ -44,9 +48,36 @@ class StatefulCollection:
             metas.append(record["metadata"])
         return {"ids": got_ids, "documents": docs, "metadatas": metas}
 
-    def query(self, query_embeddings=None, n_results=None, include=None):
+    @staticmethod
+    def _matches(metadata: dict, where: dict | None) -> bool:
+        """The subset of Chroma's where grammar the service uses."""
+        if not where:
+            return True
+        for key, condition in where.items():
+            if key == "$and":
+                if not all(StatefulCollection._matches(metadata, c) for c in condition):
+                    return False
+                continue
+            (operator, operand), = condition.items()
+            if operator == "$in":
+                if metadata.get(key) not in operand:
+                    return False
+            elif operator == "$nin":
+                # Chroma keeps records that lack the key.
+                if key in metadata and metadata[key] in operand:
+                    return False
+            else:
+                raise AssertionError(f"unsupported operator {operator}")
+        return True
+
+    def query(self, query_embeddings=None, n_results=None, include=None, where=None):
+        self.query_calls.append({"n_results": n_results, "where": where})
         limit = n_results or len(self.dense_ids)
-        ids = [doc_id for doc_id in self.dense_ids if doc_id in self.records][:limit]
+        ids = [
+            doc_id
+            for doc_id in self.dense_ids
+            if doc_id in self.records and self._matches(self.records[doc_id]["metadata"], where)
+        ][:limit]
         docs = [self.records[doc_id]["document"] for doc_id in ids]
         metas = [self.records[doc_id]["metadata"] for doc_id in ids]
         distances = [self.dense_distance for _ in ids]
@@ -66,6 +97,9 @@ class StatefulClient:
 
     def get_or_create_collection(self, *args, **kwargs):
         return StatefulClient.shared
+
+    def list_collections(self):
+        return []
 
 
 class DummyProvider:
@@ -278,6 +312,214 @@ class HybridSearchTests(unittest.TestCase):
             results = index.search("E11000 duplicate key")
             self.assertTrue(index.reranker.calls)
             self.assertEqual(results[0].source_file, "mongo.md")
+
+
+DEPRECATED_NOTE = """---
+status: Deprecated
+---
+# Old mongo writes
+
+## Use this when
+Handling duplicate key failures.
+
+## Summary
+Mongo raises E11000 on duplicate key violations during upsert.
+
+## Key facts
+- E11000 duplicate key error means a unique index conflict.
+
+## Evidence
+- src/mongo.py
+
+## Retrieval hints
+- duplicate key
+"""
+
+
+class FilterInsideQueryTests(unittest.TestCase):
+    setUp = HybridSearchTests.setUp
+    _settings = HybridSearchTests._settings
+    _build_index = HybridSearchTests._build_index
+
+    def _wiki_index(self, root: Path, files: dict[str, str], **overrides):
+        wiki_root = root / "wiki"
+        for rel, text in files.items():
+            target = wiki_root / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(text, encoding="utf-8")
+        index = self.indexer_module.KnowledgeIndex(self._settings(root, **overrides))
+        index.reindex()
+        return index
+
+    def _packet_ids(self, index, prefix: str = ""):
+        return sorted(
+            doc_id for doc_id in index.collection.records
+            if doc_id.startswith(prefix) and "::packet::" in doc_id
+        )
+
+    def test_narrow_scope_finds_notes_beyond_the_unfiltered_candidate_window(self) -> None:
+        with TemporaryDirectory() as tmp:
+            files = {f"other/n{i:02d}.md": AUTH_NOTE for i in range(70)}
+            files["team/target.md"] = MONGO_NOTE
+            index = self._wiki_index(Path(tmp), files, hybrid_search=False)
+            # 70 out-of-scope notes outrank the single in-scope note.
+            index.collection.dense_ids = self._packet_ids(index, "other/") + [
+                "team/target.md::packet::0"
+            ]
+            self.assertGreater(len(index.collection.dense_ids), 60)
+            results = index.search("duplicate key", path_prefix="team")
+            self.assertEqual({r.source_file for r in results}, {"team/target.md"})
+
+    def test_capitalised_deprecated_status_is_excluded(self) -> None:
+        with TemporaryDirectory() as tmp:
+            index = self._wiki_index(
+                Path(tmp), {"mongo.md": MONGO_NOTE, "old.md": DEPRECATED_NOTE}
+            )
+            index.collection.dense_ids = self._packet_ids(index)
+            for record in index.collection.records.values():
+                if record["metadata"]["source_file"] == "old.md":
+                    self.assertEqual(record["metadata"]["note_status"], "deprecated")
+            sources = {r.source_file for r in index.search("E11000 duplicate key")}
+            self.assertEqual(sources, {"mongo.md"})
+            sources = {
+                r.source_file
+                for r in index.search("E11000 duplicate key", include_inactive=True)
+            }
+            self.assertIn("old.md", sources)
+
+    def test_empty_scope_is_a_miss_without_querying(self) -> None:
+        with TemporaryDirectory() as tmp:
+            index = self._build_index(Path(tmp))
+            before = len(index.collection.query_calls)
+            self.assertEqual(index.search("duplicate key", path_prefix="nowhere"), [])
+            self.assertEqual(len(index.collection.query_calls), before)
+
+    def test_scope_covering_everything_matches_unscoped(self) -> None:
+        with TemporaryDirectory() as tmp:
+            index = self._wiki_index(
+                Path(tmp), {"docs/a.md": AUTH_NOTE, "docs/b.md": MONGO_NOTE}
+            )
+            index.collection.dense_ids = self._packet_ids(index)
+            unscoped = index.search("E11000 duplicate key")
+            scoped = index.search("E11000 duplicate key", path_prefix="docs")
+            self.assertEqual(
+                [(r.source_file, r.chunk_id) for r in scoped],
+                [(r.source_file, r.chunk_id) for r in unscoped],
+            )
+            calls = index.collection.query_calls
+            self.assertEqual(calls[-1]["where"], calls[-2]["where"])
+            self.assertNotIn("source_file", str(calls[-1]["where"]))
+
+    def test_where_shapes(self) -> None:
+        with TemporaryDirectory() as tmp:
+            index = self._wiki_index(
+                Path(tmp), {"a/x.md": AUTH_NOTE, "b/y.md": MONGO_NOTE}
+            )
+            index.search("login", include_inactive=True)
+            self.assertIsNone(index.collection.query_calls[-1]["where"])
+            index.search("login")
+            self.assertEqual(
+                index.collection.query_calls[-1]["where"],
+                {"note_status": {"$nin": ["deprecated", "superseded"]}},
+            )
+            index.search("login", include_inactive=True, path_prefix="a")
+            self.assertEqual(
+                index.collection.query_calls[-1]["where"],
+                {"source_file": {"$in": ["a/x.md"]}},
+            )
+            index.search("login", path_prefix="a")
+            self.assertEqual(
+                index.collection.query_calls[-1]["where"],
+                {
+                    "$and": [
+                        {"source_file": {"$in": ["a/x.md"]}},
+                        {"note_status": {"$nin": ["deprecated", "superseded"]}},
+                    ]
+                },
+            )
+
+    def test_scoped_search_resolves_scope_without_parsing_the_manifest(self) -> None:
+        with TemporaryDirectory() as tmp:
+            index = self._wiki_index(
+                Path(tmp), {"a/x.md": AUTH_NOTE, "b/y.md": MONGO_NOTE}
+            )
+            index.collection.dense_ids = []
+            real = index.store.read_manifest
+            calls = []
+            index.store.read_manifest = lambda: calls.append(1) or real()
+            sources = {r.source_file for r in index.search("E11000 duplicate key", path_prefix="b")}
+            self.assertEqual(sources, {"b/y.md"})
+            self.assertEqual(index.search("duplicate key", path_prefix="nowhere"), [])
+            self.assertEqual(calls, [])
+
+    def test_lexical_only_hit_outside_scope_is_not_admitted(self) -> None:
+        with TemporaryDirectory() as tmp:
+            index = self._wiki_index(
+                Path(tmp), {"a/x.md": AUTH_NOTE, "b/y.md": MONGO_NOTE}
+            )
+            index.collection.dense_ids = []
+            outside = next(
+                doc_id for doc_id, record in index.collection.records.items()
+                if record["metadata"]["source_file"] == "b/y.md"
+            )
+            index._lexical_search = lambda *args, **kwargs: [
+                (outside, 1.0, {"E11000", "duplicate"})
+            ]
+            self.assertEqual(index.search("E11000 duplicate", path_prefix="a"), [])
+
+    def test_lexical_scope_and_status_are_filtered_in_the_store(self) -> None:
+        with TemporaryDirectory() as tmp:
+            index = self._wiki_index(
+                Path(tmp),
+                {
+                    "a/mongo.md": MONGO_NOTE,
+                    "b/mongo.md": MONGO_NOTE,
+                    "b/old.md": DEPRECATED_NOTE,
+                    "c/auth.md": AUTH_NOTE,
+                    "c/auth2.md": AUTH_NOTE,
+                    "c/auth3.md": AUTH_NOTE,
+                    "c/auth4.md": AUTH_NOTE,
+                    "c/auth5.md": AUTH_NOTE,
+                },
+            )
+            index.collection.dense_ids = []
+            sources = {r.source_file for r in index.search("E11000 duplicate key", path_prefix="b")}
+            self.assertEqual(sources, {"b/mongo.md"})
+
+
+@unittest.skipUnless(importlib.util.find_spec("chromadb"), "chromadb not installed")
+class RealChromaWhereTests(unittest.TestCase):
+    """Proves the where grammar the service builds against the real engine."""
+
+    def test_in_nin_and_missing_status(self) -> None:
+        sys.modules.pop("chromadb", None)
+        import chromadb  # noqa: E402
+
+        with TemporaryDirectory() as tmp:
+            collection = chromadb.PersistentClient(path=tmp).get_or_create_collection(
+                "where_test", metadata={"hnsw:space": "cosine"}
+            )
+            collection.add(
+                ids=["a", "b", "c", "d"],
+                embeddings=[[1.0, 0.0]] * 4,
+                documents=["a", "b", "c", "d"],
+                metadatas=[
+                    {"source_file": "x.md", "note_status": ""},
+                    {"source_file": "x.md", "note_status": "deprecated"},
+                    {"source_file": "y.md", "note_status": "active"},
+                    {"source_file": "x.md", "other": 1},  # no note_status key
+                ],
+            )
+
+            def ids(where):
+                res = collection.query(query_embeddings=[[1.0, 0.0]], n_results=10, where=where)
+                return sorted(res["ids"][0])
+
+            nin = {"note_status": {"$nin": ["deprecated", "superseded"]}}
+            scope = {"source_file": {"$in": ["x.md"]}}
+            self.assertEqual(ids(nin), ["a", "c", "d"])
+            self.assertEqual(ids(scope), ["a", "b", "d"])
+            self.assertEqual(ids({"$and": [scope, nin]}), ["a", "d"])
 
 
 if __name__ == "__main__":

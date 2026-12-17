@@ -8,6 +8,7 @@ embedding model. Tools and resources are exercised with the in-memory
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import importlib
 import json
 import sys
@@ -50,11 +51,14 @@ class DummyKnowledgeIndex:
         self.tree_calls: list[tuple] = []
         self.capture_calls: list[dict] = []
         self.docs = {"wiki/page.md": "document body"}
+        self.indexed_hashes: dict[str, str] = {}
+        self.graph_calls = 0
         self.search_results = [DummySearchResult("wiki/page.md", "0", 0.91, "result context")]
         DummyKnowledgeIndex.last_instance = self
 
     def reindex(self):
         self.reindex_calls += 1
+        self.indexed_hashes = self.doc_hashes()
         return {"changed": 1, "removed": 0, "total_files": 1}
 
     def search(self, query, top_k=None, include_inactive=False, path_prefix=None):
@@ -70,6 +74,35 @@ class DummyKnowledgeIndex:
 
     def list_docs(self):
         return sorted(self.docs)
+
+    def doc_hashes(self):
+        return {path: hashlib.sha256(text.encode("utf-8")).hexdigest() for path, text in self.docs.items()}
+
+    def note_hashes(self):
+        # Like the real manifest, this only moves when a reindex runs.
+        return dict(self.indexed_hashes)
+
+    def graph(self):
+        self.graph_calls += 1
+        return {
+            "nodes": [
+                {"id": "wiki/page.md", "type": "note"},
+                {"id": "wiki/other.md", "type": "note"},
+                {"id": "wiki/third.md", "type": "note"},
+            ],
+            "edges": [
+                {"source": "wiki/page.md", "type": "depends_on", "target": "wiki/other.md", "target_type": "note"},
+                {"source": "wiki/third.md", "type": "owns", "target": "wiki/page.md", "target_type": "note"},
+            ],
+            "dangling": [],
+            "counts": {"notes": 3, "entities": 0, "relations": 2},
+        }
+
+    def relations_for(self, path):
+        return {
+            "out": [{"type": "depends_on", "target": "wiki/other.md", "target_type": "note"}],
+            "in": [{"type": "owns", "source": "wiki/third.md"}],
+        }
 
     def tree(self, path_prefix=None, max_depth=None):
         self.tree_calls.append((path_prefix, max_depth))
@@ -93,17 +126,21 @@ class DummyKnowledgeIndex:
 
     def write_doc(self, path, content):
         self.write_calls.append((path, content))
+        self.docs[path] = content
         return {"status": "ok", "path": path}
 
     def edit_doc(self, path, old_text, new_text):
+        self.docs[path] = self.docs[path].replace(old_text, new_text)
         return {"status": "ok", "path": path}
 
     def delete_doc(self, path):
         self.delete_calls.append(path)
+        self.docs.pop(path, None)
         return {"status": "ok", "path": path}
 
     def rename_doc(self, source_path, destination_path):
         self.rename_calls.append((source_path, destination_path))
+        self.docs[destination_path] = self.docs.pop(source_path, "")
         return {"status": "ok", "source_path": source_path, "destination_path": destination_path}
 
 
@@ -118,6 +155,7 @@ def settings(**overrides):
         min_relevance=0.35,
         staleness_days=90,
         watch_interval_seconds=0,
+        resource_page_size=200,
     )
     values.update(overrides)
     return types.SimpleNamespace(**values)
@@ -203,6 +241,7 @@ class ResourceTests(AppTestCase):
             {
                 "wiki://tree": "application/json",
                 "wiki://schema": "application/json",
+                "wiki://graph": "application/json",
                 "wiki://notes/wiki/page.md": "text/markdown",
             },
         )
@@ -268,6 +307,60 @@ class ResourceTests(AppTestCase):
         self.assertIn("wiki://notes/My%20Note%20%231.md", uris)
         self.assertEqual(text, "# One")
 
+    def test_resources_list_is_paged(self) -> None:
+        self.patch(
+            self.app_module.Settings, "load", staticmethod(lambda: settings(resource_page_size=2))
+        )
+        app = self.create_app()
+        for number in range(4):
+            DummyKnowledgeIndex.last_instance.docs[f"n{number}.md"] = "# N"
+
+        async def body(client):
+            pages = []
+            cursor = None
+            while True:
+                page = await client.list_resources_mcp(cursor=cursor)
+                pages.append([str(r.uri) for r in page.resources])
+                cursor = page.next_cursor
+                if not cursor:
+                    return pages
+
+        pages = self.run_with_client(app, body, lifespan=False)
+        self.assertEqual(len(pages[0]), 2)
+        self.assertGreater(len(pages), 1)
+        flat = [uri for page in pages for uri in page]
+        self.assertEqual(len(flat), len(set(flat)))
+        self.assertEqual(
+            set(flat),
+            {"wiki://tree", "wiki://schema", "wiki://graph", "wiki://notes/wiki/page.md"}
+            | {f"wiki://notes/n{number}.md" for number in range(4)},
+        )
+
+    def test_note_listing_is_rebuilt_only_when_the_index_changes(self) -> None:
+        app = self.create_app()
+        index = DummyKnowledgeIndex.last_instance
+        calls = []
+        original = index.list_docs
+        index.list_docs = lambda: calls.append(1) or original()
+
+        async def body(client):
+            await client.list_resources()  # primes the cache once the first pass is done
+            primed = len(calls)
+            await client.list_resources()
+            await client.list_resources()
+            unchanged = len(calls) - primed
+            await client.call_tool(
+                "wiki_write", {"path": "new.md", "content": "# New"}
+            )
+            await app.state.coordinator.request_reindex("test", wait=True)
+            uris = {str(r.uri) for r in await client.list_resources()}
+            return unchanged, primed, len(calls), uris
+
+        unchanged, primed, after, uris = self.run_with_client(app, body)
+        self.assertEqual(unchanged, 0)
+        self.assertGreater(after, primed + unchanged)
+        self.assertIn("wiki://notes/new.md", uris)
+
     def test_note_resource_reads_markdown(self) -> None:
         app = self.create_app()
 
@@ -320,6 +413,15 @@ class ResourceTests(AppTestCase):
         self.assertEqual(tree["total_notes"], 1)
         self.assertIn("audit", schema)
 
+    def test_graph_resource_is_json(self) -> None:
+        app = self.create_app()
+
+        async def body(client):
+            return json.loads((await client.read_resource("wiki://graph"))[0].text)
+
+        graph = self.run_with_client(app, body, lifespan=False)
+        self.assertEqual(graph, DummyKnowledgeIndex.last_instance.graph())
+
 
 class ToolTests(AppTestCase):
     def test_search_returns_chunk_results_with_source(self) -> None:
@@ -338,6 +440,32 @@ class ToolTests(AppTestCase):
             }],
         )
         self.assertEqual(result["diagnostics"], {"miss": False, "minimum_relevance": 0.35})
+
+    def test_search_relations_opt_in(self) -> None:
+        app = self.create_app()
+        expected = {
+            "out": [{"type": "depends_on", "target": "wiki/other.md", "target_type": "note"}],
+            "in": [{"type": "owns", "source": "wiki/third.md"}],
+        }
+        dummy = DummyKnowledgeIndex.last_instance
+
+        plain = self.call(app, "wiki_search", query="query")
+        self.assertNotIn("relations", plain["results"][0])
+        self.assertEqual(dummy.graph_calls, 0)
+
+        chunk = self.call(app, "wiki_search", query="query", relations=True)
+        self.assertEqual(chunk["results"][0]["relations"], expected)
+        self.assertEqual(dummy.graph_calls, 1)
+
+        DummyKnowledgeIndex.last_instance.search_results = [
+            packet_result("wiki/page.md", {"kind": "reference", "summary": "S"})
+        ]
+        for depth in ("abstract", "packet"):
+            item = self.call(app, "wiki_search", query="query", depth=depth, relations=True)["results"][0]
+            self.assertEqual(item["relations"], expected)
+            self.assertNotIn("relations", item.get("packet", {}))
+            without = self.call(app, "wiki_search", query="query", depth=depth)["results"][0]
+            self.assertNotIn("relations", without)
 
     def test_search_rejects_unknown_depth(self) -> None:
         app = self.create_app()
@@ -629,8 +757,146 @@ class HealthTests(AppTestCase):
     def test_version_endpoint_exposes_compatibility_contract(self) -> None:
         app = self.create_app()
         result = asyncio.run(route(app, "/version")())
-        self.assertEqual(result["index_schema_version"], 7)
-        self.assertEqual(result["mcp_tool_contract_version"], 9)
+        self.assertEqual(result["index_schema_version"], 8)
+        self.assertEqual(result["mcp_tool_contract_version"], 10)
+
+
+class ChangeTests(AppTestCase):
+    async def changes(self, app, since=None, epoch=None):
+        kwargs = {} if since is None else {"since": since, "epoch": epoch}
+        return await route(app, "/changes")(**kwargs)
+
+    async def wait_for_seq(self, app, after, epoch):
+        for _ in range(300):
+            result = await self.changes(app, after, epoch)
+            if result["seq"] > after:
+                return result
+            await asyncio.sleep(0.02)
+        self.fail("no change was recorded")
+
+    async def baseline(self, app):
+        for _ in range(300):
+            if app.state.coordinator.snapshot()["last_success_utc"]:
+                break
+            await asyncio.sleep(0.02)
+        first = await self.changes(app)
+        return first["epoch"], first["seq"]
+
+    def test_changes_endpoint_starts_empty_and_resets_unknown_epoch(self) -> None:
+        app = self.create_app()
+
+        async def body(client):
+            _, seq = await self.baseline(app)
+            result = await self.changes(app)
+            self.assertTrue(result["reset"])
+            self.assertTrue(result["epoch"])
+            self.assertIsInstance(result["seq"], int)
+            self.assertEqual(result["events"], [])
+            self.assertEqual(seq, result["seq"])
+
+        self.run_with_client(app, body)
+
+    def test_write_records_created_after_reindex(self) -> None:
+        app = self.create_app()
+
+        async def body(client):
+            epoch, seq = await self.baseline(app)
+            await client.call_tool("wiki_write", {"path": "new.md", "content": "# New"})
+            result = await self.wait_for_seq(app, seq, epoch)
+            self.assertFalse(result["reset"])
+            self.assertEqual(
+                [{k: e[k] for k in ("kind", "path", "uri")} for e in result["events"]],
+                [{"kind": "created", "path": "new.md", "uri": "wiki://notes/new.md"}],
+            )
+
+        self.run_with_client(app, body)
+
+    def test_edit_records_updated(self) -> None:
+        app = self.create_app()
+
+        async def body(client):
+            epoch, seq = await self.baseline(app)
+            await client.call_tool(
+                "wiki_edit", {"path": "wiki/page.md", "old_text": "document", "new_text": "edited"}
+            )
+            result = await self.wait_for_seq(app, seq, epoch)
+            self.assertEqual([(e["kind"], e["path"]) for e in result["events"]], [("updated", "wiki/page.md")])
+
+        self.run_with_client(app, body)
+
+    def test_rename_records_delete_and_create(self) -> None:
+        app = self.create_app()
+
+        async def body(client):
+            epoch, seq = await self.baseline(app)
+            await client.call_tool(
+                "wiki_rename", {"source_path": "wiki/page.md", "destination_path": "moved.md"}
+            )
+            result = await self.wait_for_seq(app, seq, epoch)
+            self.assertEqual(
+                sorted((e["kind"], e["path"]) for e in result["events"]),
+                [("created", "moved.md"), ("deleted", "wiki/page.md")],
+            )
+
+        self.run_with_client(app, body)
+
+    def test_watcher_driven_reindex_records_changes(self) -> None:
+        app = self.create_app()
+
+        async def body(client):
+            epoch, seq = await self.baseline(app)
+            DummyKnowledgeIndex.last_instance.docs["wiki/page.md"] = "changed out of band"
+            await app.state.coordinator.request_reindex("watcher", paths={"wiki/page.md"})
+            result = await self.changes(app, seq, epoch)
+            self.assertEqual([(e["kind"], e["path"]) for e in result["events"]], [("updated", "wiki/page.md")])
+
+        self.run_with_client(app, body)
+
+    def test_failed_reindex_records_nothing(self) -> None:
+        class FlakyIndex(DummyKnowledgeIndex):
+            fail_next = False
+
+            def reindex(self):
+                if self.fail_next:
+                    self.fail_next = False
+                    raise RuntimeError("embedding failed")
+                return super().reindex()
+
+        app = self.create_app(FlakyIndex)
+        self.patch(self.app_module.LOGGER, "exception", lambda *args, **kwargs: None)
+
+        async def body(client):
+            epoch, seq = await self.baseline(app)
+            index = DummyKnowledgeIndex.last_instance
+            index.docs["wiki/page.md"] = "changed"
+            index.fail_next = True
+            failed = await app.state.coordinator.request_reindex("test")
+            self.assertEqual(failed["status"], "error")
+            self.assertEqual((await self.changes(app, seq, epoch))["events"], [])
+            await app.state.coordinator.request_reindex("test")
+            result = await self.changes(app, seq, epoch)
+            self.assertEqual([(e["kind"], e["path"]) for e in result["events"]], [("updated", "wiki/page.md")])
+
+        self.run_with_client(app, body)
+
+    def test_index_without_note_hashes_records_nothing(self) -> None:
+        class PlainIndex(DummyKnowledgeIndex):
+            def __getattribute__(self, name):
+                if name == "note_hashes":
+                    raise AttributeError(name)
+                return super().__getattribute__(name)
+
+        app = self.create_app(PlainIndex)
+
+        async def body(client):
+            self.assertFalse(hasattr(DummyKnowledgeIndex.last_instance, "note_hashes"))
+            epoch, seq = await self.baseline(app)
+            DummyKnowledgeIndex.last_instance.docs["wiki/page.md"] = "changed"
+            result = await app.state.coordinator.request_reindex("test")
+            self.assertEqual(result["status"], "ok")
+            self.assertEqual((await self.changes(app, seq, epoch))["events"], [])
+
+        self.run_with_client(app, body)
 
 
 class HelperTests(unittest.TestCase):

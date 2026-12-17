@@ -53,6 +53,21 @@ class VectorStoreSafetyTests(unittest.TestCase):
             self.assertTrue(list(root.glob("chroma.corrupt-*")))
             self.assertTrue(list(root.glob("manifest.json.corrupt-*")))
 
+    def test_failed_probe_quarantines_index_database_files(self):
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "chroma").mkdir()
+            for name in ("index.db", "index.db-wal", "index.db-shm"):
+                (root / name).write_bytes(b"store")
+            with patch("kb_service.vector_store_safety.subprocess.run") as run:
+                run.return_value = subprocess.CompletedProcess([], -11, "", "segmentation fault")
+                ensure_vector_store_is_safe(self.settings(root))
+
+            for name in ("index.db", "index.db-wal", "index.db-shm"):
+                self.assertFalse((root / name).exists(), name)
+                self.assertEqual(len(list(root.glob(f"{name}.corrupt-*"))), 1, name)
+            self.assertTrue(list(root.glob("chroma.corrupt-*")))
+
     def test_missing_store_does_not_launch_probe(self):
         with TemporaryDirectory() as temporary:
             with patch("kb_service.vector_store_safety.subprocess.run") as run:

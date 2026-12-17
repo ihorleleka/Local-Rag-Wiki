@@ -25,7 +25,10 @@ The same knowledge is readable as standard MCP resources, so resource-aware clie
 
 - `wiki://tree` (`application/json`): the `wiki_tree` result for the whole wiki.
 - `wiki://schema` (`application/json`): the `wiki_schema_report` result.
+- `wiki://graph` (`application/json`): notes, entities and authored `relations` as `nodes`, `edges`, `dangling` and `counts`; `wiki_search(relations=true)` adds per-result `relations: {out, in}`. Tool contract 10.
 - `wiki://notes/<path>` (`text/markdown`): one listed resource per indexed note, also readable through the template `wiki://notes/{path*}`.
+
+`resources/list` is paged (`KB_RESOURCE_PAGE_SIZE`, default 200, minimum 50; the size applies to every list the service serves, including tools, templates and prompts; follow `nextCursor`) and cached until the index changes. After each successful reindex the service records note changes in a bounded log (about 256 entries) served at `GET /changes`; the stdio runner polls it and turns changes into `notifications/resources/list_changed` and `notifications/resources/updated`.
 
 Resources are read-only and use the same path checks as `wiki_read`; writes stay tools.
 
@@ -42,6 +45,7 @@ Typed note kinds: `rule`, `decision`, `reference`, `runbook`, `glossary`, and `i
 ## Data and write model
 
 - Markdown notes are the source of truth.
+- Index store: `KB_ROOT/index.db` (SQLite, WAL) holds the note manifest and an FTS5 keyword table, written in one transaction per reindex; each store read (manifest with revision, keyword search) uses one snapshot; Chroma holds the vectors. Keyword scores come from FTS5 `bm25()` (terms in more than half the notes are skipped, never below one note; best hit normalised to 1.0; keyword-only hits need two matched terms or one identifier-like term). `path_prefix` and the inactive statuses are filtered inside the Chroma and FTS queries, and a scope matching no notes returns empty without querying. When the store has no or an older version (upgrade or fresh volume), schema 8 drops and rebuilds the index (Chroma collection and legacy `manifest.json`); until the first full rebuild finishes, keyword and scoped searches return few or no results. If the drop fails, the deferred startup (the default) reports degraded health and the next restart retries. An unreadable `index.db` is quarantined as `index.db.corrupt-<timestamp>` and rebuilt. See [../docs/technical.md](../docs/technical.md).
 - `wiki_read` returns the current complete Markdown content.
 - Prefer `wiki_edit(path: str, old_text: str, new_text: str)` for small updates to
   existing notes. It replaces exactly one literal occurrence of `old_text`, with
@@ -76,6 +80,7 @@ Typed note kinds: `rule`, `decision`, `reference`, `runbook`, `glossary`, and `i
 - `KB_MAX_TOP_K=20`
 - `KB_MIN_RELEVANCE=0.35`
 - `KB_STALENESS_DAYS=90` (age warnings apply only to `KB_STALENESS_KINDS=rule,decision`)
+- `KB_RESOURCE_PAGE_SIZE=200` (page size for every list the service serves, notes per `resources/list` page; minimum 50)
 - `KB_PENDING_MAX_DAYS=7` (pending notes older than this are reported as overdue)
 
 ## Run directly (without wiki-kit)

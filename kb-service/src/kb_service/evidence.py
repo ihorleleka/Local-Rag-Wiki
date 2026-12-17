@@ -226,7 +226,10 @@ class EvidenceInspector:
             suffix = PurePosixPath(target).suffix.lower()
             if "/" not in target and not direct.exists() and suffix not in KNOWN_FILE_SUFFIXES:
                 continue
-            kind = "glob" if any(char in target for char in "*?[") else "path"
+            # A file that exists under its literal name is a path even when the
+            # name has glob characters (route files such as `[...path].ts`).
+            is_glob = not direct.exists() and any(char in target for char in "*?[")
+            kind = "glob" if is_glob else "path"
             specs.append((kind, target, locator))
         return specs
 

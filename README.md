@@ -55,7 +55,16 @@ decision depends on project knowledge. In Claude Code you can also type `/wiki`;
 other clients use `$wiki`.
 
 Clients that read MCP resources also see every note as `wiki://notes/<path>`,
-plus `wiki://tree` and `wiki://schema`, with no client-specific setup.
+plus `wiki://tree` and `wiki://schema`, with no client-specific setup. The list
+is paged (`KB_RESOURCE_PAGE_SIZE`, default 200), and clients can subscribe: when
+notes are created, renamed, edited or deleted, the runner sends
+`notifications/resources/list_changed` and `notifications/resources/updated`
+within a few seconds of the index catching up (`KB_CHANGE_POLL_MS`, default 3000).
+
+Notes may declare `relations:` (`depends_on`, `implements`, `owns`, `supersedes`,
+`affects`) in frontmatter. `wiki://graph` serves the resulting graph of notes and
+entities, and `wiki_search` with `relations: true` adds each result's incoming and
+outgoing relations. The tool contract is version 10.
 
 Good notes are short (about 60-100 lines) and record what is expensive to
 rediscover from code:

@@ -204,14 +204,17 @@ def main() -> int:
             staleness_days=90,
         )
         index = KnowledgeIndex(settings)
-        index.reindex()
-        report = {
-            "dataset": dataset.get("name", args.dataset.name),
-            "embedding_model": settings.embedding_model,
-            "minimum_relevance": settings.min_relevance,
-            "top_k": args.top_k,
-            **evaluate(index, cases, args.top_k),
-        }
+        try:
+            index.reindex()
+            report = {
+                "dataset": dataset.get("name", args.dataset.name),
+                "embedding_model": settings.embedding_model,
+                "minimum_relevance": settings.min_relevance,
+                "top_k": args.top_k,
+                **evaluate(index, cases, args.top_k),
+            }
+        finally:
+            index.close()
 
     failures = gate_failures(report, dataset["thresholds"])
     report["gate"] = {"passed": not failures, "failures": failures}

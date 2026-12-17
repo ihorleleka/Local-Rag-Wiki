@@ -101,6 +101,30 @@ class EvidenceInspectorTests(unittest.TestCase):
             self.assertEqual(report.state, "missing")
             self.assertTrue(all(anchor.identity for anchor in report.anchors if anchor.exists))
 
+    def test_route_files_with_brackets_are_paths_not_globs(self) -> None:
+        with TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            make_repository(root)
+            pages = root / "src" / "pages"
+            (pages / "api").mkdir(parents=True)
+            (pages / "api" / "[...path].ts").write_text("export {}\n", encoding="utf-8")
+            (pages / "[eventId].astro").write_text("---\n---\n", encoding="utf-8")
+            git(root, "add", ".")
+            git(root, "commit", "-m", "route files")
+            report = EvidenceInspector(root).inspect(
+                [
+                    "`src/pages/api/[...path].ts`",
+                    "`src/pages/[eventId].astro`",
+                    "`src/*.cs`",
+                ]
+            )
+
+            kinds = {anchor.target: anchor.kind for anchor in report.anchors}
+            self.assertEqual(kinds["src/pages/api/[...path].ts"], "path")
+            self.assertEqual(kinds["src/pages/[eventId].astro"], "path")
+            self.assertEqual(kinds["src/*.cs"], "glob")
+            self.assertEqual(report.missing_targets, ())
+
     def test_uncommitted_and_same_day_committed_changes_are_detected_by_identity(self) -> None:
         with TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)

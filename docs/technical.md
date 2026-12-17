@@ -72,11 +72,79 @@ serves) and starts or attaches the container in the background. Tool calls,
 waiting after `KB_WARMUP_TIMEOUT_MS` (default 100 s) returns a "warming up" error
 with the recovery command, and the next call retries a failed start. The
 background start waits up to 120 s for a cold container. `KB_LAZY_INIT=0`
-restores blocking startup. Lifecycle commands (`KB_LIFECYCLE_COMMAND`) and
+restores blocking startup (that path passes the service's own `initialize` reply
+through and sends no resource notices). Lifecycle commands (`KB_LIFECYCLE_COMMAND`) and
 `KB_ATTACH_ONLY=1` always block so their exit code reports the result.
 
 Generated client timeouts: Codex gets 150 s startup and 120 s tool calls,
 OpenCode a 150 s discovery timeout, Claude Code `MCP_TIMEOUT=150000`.
+
+### Knowledge graph
+
+Notes declare `relations:` as single-key maps (`depends_on`, `implements`,
+`owns`, `supersedes`, `affects`) whose targets are note paths or `applies_to`
+values; `applies_to` itself yields implicit `applies_to` edges. The service
+builds the graph from stored frontmatter, cached per index revision, and serves
+it as `wiki://graph` (`nodes`, `edges`, `dangling`, `counts`).
+`wiki_search(relations=true)` adds item-level `relations: {out, in}` (each capped
+at 12). The schema report audits relations (its `summary.relation_count` counts
+every parsed relation, including dangling and self ones, while the graph's
+`counts.relations` counts resolved, non-self relations), and the bridge sends
+`resources/updated` for `wiki://graph` when notes change. MCP tool contract: 10.
+
+### Index store
+
+The service keeps its index under `KB_ROOT`. `index.db` (SQLite, WAL) holds the
+note manifest, one row per note, and an FTS5 keyword table; Chroma holds the
+vectors. A reindex commits the manifest and keyword rows in one transaction, and
+each store read (the manifest with its revision, and a keyword search) uses a
+single snapshot, so a reader never sees a manifest and revision that belong to
+different commits.
+
+Keyword search uses SQLite FTS5 `bm25()`. Terms that appear in more than half of
+the notes are skipped; the limit is never below one note, so a one-note wiki
+still searches. Frequency is counted per note, not per record. Scores are
+normalised so the best hit is 1.0. The admission rule applies to keyword-only
+hits (those not already among the dense candidates): two matched terms, or one
+identifier-like term, with a score of at least `KB_LEXICAL_MIN_SCORE`. Matched
+terms count only terms that survived the common-term filter.
+
+The `path_prefix` scope and the inactive statuses (`superseded`, `deprecated`,
+case-insensitive) are applied inside the Chroma and FTS queries, so a narrow
+scope is not limited by the candidate window. A scope that matches no notes
+returns an empty result without querying.
+
+Index schema 8 replaces the earlier in-memory keyword index and the
+`manifest.json` file. When the store has no or an older version (an upgrade, or
+a fresh volume), the old index (the Chroma collection and any legacy
+`manifest.json`) is dropped and rebuilt automatically. Until the first full
+rebuild finishes, keyword and scoped searches return few or no results. If the
+drop fails, the service (with its default deferred startup) reports degraded
+health and retries on the next restart. An unreadable `index.db` is moved aside
+as `index.db.corrupt-<timestamp>` (with its `-wal` and `-shm` files) at start
+and rebuilt, and quarantine of a corrupt vector store also moves `index.db*`.
+
+Measured on a 1000-note benchmark (before, after): search 0.249 s, 0.026 s;
+initial index 3.01 s, 3.58 s; unchanged rescan 0.042 s, 0.044 s; targeted
+reindex 0.083 s, 0.107 s.
+
+### Resource paging and change notices
+
+`resources/list` is paged by the service (`KB_RESOURCE_PAGE_SIZE`, default 200,
+minimum 50, with `nextCursor`; the size applies to every list the service
+serves, not only resources) and cached until the index changes. After each successful
+reindex the service records note changes (created, updated, deleted; a rename is
+a delete plus a create) in a bounded in-memory log of about 256 entries, served
+at plain HTTP `GET /changes` next to `/health` (not an MCP tool). The runner
+advertises `resources: {listChanged: true, subscribe: true}`, keeps
+`resources/subscribe` state itself, and once the service is ready polls
+`/changes` every `KB_CHANGE_POLL_MS` (default 3000; `0` disables, in which case the bridge still advertises
+`listChanged`/`subscribe` but sends no notices). The first poll
+only sets the cursor. It then writes `notifications/resources/list_changed` for
+created or deleted notes and `notifications/resources/updated` (`params.uri`) for
+subscribed URIs; a container restart (new epoch) notifies everything. Poll
+failures are silent. Notices therefore arrive within a few seconds of the index
+catching up, never before.
 
 ### Long-running sessions
 

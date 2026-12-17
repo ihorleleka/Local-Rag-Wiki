@@ -9,7 +9,7 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-from kb_service.lexical import BM25Index, is_identifier_like, lexical_terms
+from kb_service.lexical import is_identifier_like, lexical_terms
 
 
 class LexicalTermTests(unittest.TestCase):
@@ -29,54 +29,6 @@ class LexicalTermTests(unittest.TestCase):
         self.assertIn("404", terms)
         self.assertIn("e11000", terms)
         self.assertIn("handle", terms)
-
-
-class BM25Tests(unittest.TestCase):
-    def _corpus(self) -> BM25Index:
-        return BM25Index.build(
-            [
-                ("auth.md", "authentication login sessions and token refresh"),
-                ("mongo.md", "mongo write conflict E11000 duplicate key error"),
-                ("grid.md", "responsive page grid layout and column spans"),
-            ]
-        )
-
-    def test_rare_identifier_ranks_its_owner_first(self) -> None:
-        index = self._corpus()
-        results = index.search("E11000 duplicate key", limit=5)
-        self.assertTrue(results)
-        self.assertEqual(results[0][0], "mongo.md")
-        self.assertEqual(results[0][1], 1.0)
-
-    def test_no_match_returns_empty(self) -> None:
-        index = self._corpus()
-        self.assertEqual(index.search("kubernetes ingress helm chart", limit=5), [])
-
-    def test_majority_common_term_is_dropped(self) -> None:
-        # "service" appears in every document, so it is non-discriminative and
-        # must not manufacture a match for a query that shares only that word.
-        index = BM25Index.build(
-            [
-                ("a.md", "service alpha unique_alpha"),
-                ("b.md", "service beta unique_beta"),
-                ("c.md", "service gamma unique_gamma"),
-            ]
-        )
-        self.assertEqual(index.search("service", limit=5), [])
-        focused = index.search("unique_beta", limit=5)
-        self.assertEqual(focused[0][0], "b.md")
-
-    def test_empty_index_is_safe(self) -> None:
-        index = BM25Index.build([])
-        self.assertEqual(len(index), 0)
-        self.assertEqual(index.search("anything", limit=5), [])
-
-    def test_search_reports_matched_terms(self) -> None:
-        index = self._corpus()
-        results = index.search("E11000 duplicate key", limit=5)
-        top_id, _score, matched = results[0]
-        self.assertEqual(top_id, "mongo.md")
-        self.assertIn("e11000", matched)
 
 
 class IdentifierHeuristicTests(unittest.TestCase):

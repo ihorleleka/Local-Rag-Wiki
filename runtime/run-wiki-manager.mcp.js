@@ -31,11 +31,14 @@ const ALLOW_NETWORK_EXPOSURE = ["1", "true"].includes(
 const KB_WIKI_ROOT = "/workspace/wiki";
 const KB_REPOSITORY_ROOT = "/repository";
 const KB_ROOT = "/workspace/.kb";
-const OPTIONAL_HEALTH_ENV = [
+// Service settings passed to the container only when the user sets them, so
+// the service keeps its own defaults otherwise.
+const OPTIONAL_SERVICE_ENV = [
   "KB_STALENESS_DAYS",
   "KB_STALENESS_KINDS",
   "KB_PENDING_MAX_DAYS",
   "KB_NOTE_MAX_LINES",
+  "KB_RESOURCE_PAGE_SIZE",
 ];
 const MODEL_CACHE_ROOT = "/root/.cache/chroma";
 let kbVolume = null;
@@ -112,6 +115,15 @@ const LAZY_INIT = !["0", "false", "no", "off"].includes(
 // already warm after a reboot (for example "unless-stopped"). Unset keeps Docker's "no".
 const KB_RESTART_POLICY = (process.env.KB_RESTART_POLICY || "").trim();
 const POLL_INTERVAL_MS = 500;
+// How often the bridge asks the service for note changes to turn into resource
+// notices (ms). 0 disables the poller.
+const CHANGE_POLL_MS = parseTimeoutMs(
+  process.env.KB_CHANGE_POLL_MS,
+  3000,
+  "KB_CHANGE_POLL_MS",
+  { allowZero: true }
+);
+const CHANGE_FETCH_TIMEOUT_MS = 5000;
 
 let shuttingDown = false;
 let bridgeStarted = false;
@@ -363,11 +375,11 @@ function wikiMountMatches(wikiSource, wikiPath) {
   return !wikiSource || normalizeMountPath(wikiSource) === normalizeMountPath(wikiPath);
 }
 
-function parseTimeoutMs(raw, fallback, name) {
+function parseTimeoutMs(raw, fallback, name, { allowZero = false } = {}) {
   if (!raw) return fallback;
   const value = Number(raw);
-  if (!Number.isInteger(value) || value <= 0) {
-    throw new Error(`Invalid ${name} "${raw}". Expected a positive integer.`);
+  if (!Number.isInteger(value) || value < (allowZero ? 0 : 1)) {
+    throw new Error(`Invalid ${name} "${raw}". Expected a ${allowZero ? "non-negative" : "positive"} integer.`);
   }
   return value;
 }
@@ -560,8 +572,7 @@ async function startContainer(port) {
     `KB_RERANKER_MODEL_PATH=${rerankerModelPathForContainer}`,
     "-e",
     `KB_RERANKER_TOP_N=${KB_RERANKER_TOP_N}`,
-    // Health-signal thresholds keep the service defaults unless the user sets them.
-    ...OPTIONAL_HEALTH_ENV.flatMap((name) =>
+    ...OPTIONAL_SERVICE_ENV.flatMap((name) =>
       process.env[name] ? ["-e", `${name}=${process.env[name]}`] : []
     ),
     "-v",
@@ -961,6 +972,124 @@ function startHttpBridge(mcpUrl) {
   startStdioBridge((writeJson) => createMcpMessageHandler(mcpUrl, writeJson));
 }
 
+// Plain GET of the service's /changes with a wall-clock deadline; rejects on a
+// non-2xx status or a body that is not JSON.
+function getChangesJson(url) {
+  return new Promise((resolve, reject) => {
+    const req = http.get(url, (res) => {
+      const chunks = [];
+      res.on("data", (chunk) => chunks.push(chunk));
+      res.on("error", (error) => {
+        clearTimeout(deadline);
+        reject(error);
+      });
+      res.on("end", () => {
+        clearTimeout(deadline);
+        if (res.statusCode < 200 || res.statusCode > 299) {
+          reject(new Error(`/changes returned HTTP ${res.statusCode}`));
+          return;
+        }
+        try {
+          resolve(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+        } catch (error) {
+          reject(error);
+        }
+      });
+    });
+    const deadline = setTimeout(() => {
+      const error = new Error("/changes request timeout");
+      reject(error);
+      req.destroy(error);
+    }, CHANGE_FETCH_TIMEOUT_MS);
+    req.on("error", (error) => {
+      clearTimeout(deadline);
+      reject(error);
+    });
+  });
+}
+
+// Polls the service's change log and turns new events into resource notices.
+// The next poll is scheduled only after the previous one finishes, so polls never
+// overlap. Failures are silent: the cursor stays put and the next poll retries.
+function createChangePoller({
+  changesUrl,
+  intervalMs,
+  subscriptions,
+  clientReady,
+  writeJson,
+  fetchJson = getChangesJson,
+}) {
+  let epoch = null;
+  let seq = 0;
+  let timer = null;
+  let stopped = false;
+  let started = false;
+
+  const notify = (method, params) =>
+    writeJson(JSON.stringify({ jsonrpc: "2.0", method, ...(params ? { params } : {}) }));
+
+  async function pollOnce() {
+    const url = new URL(changesUrl);
+    url.searchParams.set("since", String(seq));
+    if (epoch !== null) url.searchParams.set("epoch", epoch);
+    let data;
+    try {
+      data = await fetchJson(url);
+    } catch {
+      return;
+    }
+    if (!data || typeof data.epoch !== "string" || !Number.isInteger(data.seq)) return;
+    const firstPoll = epoch === null;
+    epoch = data.epoch;
+    seq = data.seq;
+    if (firstPoll || stopped || !clientReady()) return;
+
+    const events = Array.isArray(data.events)
+      ? data.events.filter((event) => event && typeof event === "object")
+      : [];
+    if (data.reset || events.some((event) => event.kind === "created" || event.kind === "deleted")) {
+      notify("notifications/resources/list_changed");
+    }
+    const updated = new Set();
+    if (data.reset) {
+      for (const uri of subscriptions) updated.add(uri);
+    } else if (events.length > 0) {
+      for (const event of events) {
+        if (subscriptions.has(event.uri)) updated.add(event.uri);
+      }
+      for (const uri of ["wiki://tree", "wiki://schema", "wiki://graph"]) {
+        if (subscriptions.has(uri)) updated.add(uri);
+      }
+    }
+    for (const uri of updated) notify("notifications/resources/updated", { uri });
+  }
+
+  async function loop() {
+    try {
+      await pollOnce();
+    } catch {
+      // A malformed response must not end the chain; the next poll retries.
+    }
+    if (stopped) return;
+    timer = setTimeout(loop, intervalMs);
+    timer.unref();
+  }
+
+  return {
+    pollOnce,
+    start() {
+      if (started || stopped) return;
+      started = true;
+      loop();
+    },
+    stop() {
+      stopped = true;
+      clearTimeout(timer);
+      timer = null;
+    },
+  };
+}
+
 function recoveryCommands() {
   return (
     "Recovery: in the repository root run `npx -y @ihorleleka/wiki-kit start .` " +
@@ -984,10 +1113,28 @@ function createWarmingHandler(warmUp, writeJson, options = {}) {
   let clientInitialize = null;
   let clientInitialized = false;
   let backendQueue = Promise.resolve();
+  let forwardedInitialize = null; // { id } while a forwarded re-initialize awaits its reply
+  const subscriptions = new Set();
+  const changePollMs = options.changePollMs ?? CHANGE_POLL_MS;
+  let changePoller = null;
 
   const reply = (id, result) => writeJson(JSON.stringify({ jsonrpc: "2.0", id, result }));
   const fail = (id, code, message) =>
     writeJson(JSON.stringify({ jsonrpc: "2.0", id, error: { code, message } }));
+
+  // One poller per bridge: it turns the service's change log into resource
+  // notices. A retried warm-up keeps the poller it already has.
+  function startChangePoller(mcpUrl) {
+    if (changePoller || changePollMs <= 0) return;
+    changePoller = createChangePoller({
+      changesUrl: new URL("/changes", mcpUrl),
+      intervalMs: changePollMs,
+      subscriptions,
+      clientReady: () => clientInitialized,
+      writeJson,
+    });
+    changePoller.start();
+  }
 
   function begin() {
     if (phase === "starting" || phase === "ready") return warmPromise;
@@ -999,7 +1146,10 @@ function createWarmingHandler(warmUp, writeJson, options = {}) {
         const replayed = [];
         backend = createMcpMessageHandler(
           mcpUrl,
-          (text) => { if (suppressBackendOutput) replayed.push(text); else writeJson(text); },
+          (text) => {
+            if (suppressBackendOutput) replayed.push(text);
+            else writeJson(withBridgeCapabilities(text));
+          },
           bridgeOptions
         );
         // The client already completed its handshake with the static manifest;
@@ -1018,6 +1168,7 @@ function createWarmingHandler(warmUp, writeJson, options = {}) {
           }
         }
         phase = "ready";
+        startChangePoller(mcpUrl);
       })
       .catch((error) => {
         phase = "failed";
@@ -1028,6 +1179,24 @@ function createWarmingHandler(warmUp, writeJson, options = {}) {
       });
     warmPromise.catch(() => {});
     return warmPromise;
+  }
+
+  // The service does not know the bridge sends resource notices; the forwarded
+  // initialize reply (matched by id) must still advertise them.
+  function withBridgeCapabilities(text) {
+    if (!forwardedInitialize) return text;
+    try {
+      const message = JSON.parse(text);
+      if (message?.id !== forwardedInitialize.id || !message.result) return text;
+      forwardedInitialize = null;
+      message.result.capabilities = {
+        ...message.result.capabilities,
+        resources: { ...message.result.capabilities?.resources, ...manifest.RESOURCE_CAPABILITIES },
+      };
+      return JSON.stringify(message);
+    } catch {
+      return text;
+    }
   }
 
   function warmingMessage(timedOut) {
@@ -1105,13 +1274,17 @@ function createWarmingHandler(warmUp, writeJson, options = {}) {
     if (request.method === "initialize") {
       clientInitialize = request;
       clientInitialized = false;
+      subscriptions.clear();
       // A new handshake discards any earlier backend session state.
-      if (backend && phase === "ready") await forward(request, jsonText);
-      else {
+      if (backend && phase === "ready") {
+        forwardedInitialize = { id: request.id };
+        await forward(request, jsonText);
+        forwardedInitialize = null;
+      } else {
         begin();
         reply(request.id, {
           protocolVersion: negotiate(request.params?.protocolVersion),
-          capabilities: { tools: { listChanged: false }, resources: { listChanged: false } },
+          capabilities: { tools: { listChanged: false }, resources: manifest.RESOURCE_CAPABILITIES },
           serverInfo: manifest.SERVER_INFO,
           instructions: manifest.INSTRUCTIONS,
         });
@@ -1121,6 +1294,18 @@ function createWarmingHandler(warmUp, writeJson, options = {}) {
     if (request.method === "notifications/initialized") {
       clientInitialized = true;
       if (backend && phase === "ready") await forward(request, jsonText);
+      return;
+    }
+    // Subscriptions live in the bridge (it sends the notices), never in the service.
+    if ((request.method === "resources/subscribe" || request.method === "resources/unsubscribe") && hasId) {
+      const uri = request.params?.uri;
+      if (typeof uri !== "string" || !uri) {
+        fail(request.id, -32602, "Invalid params: uri is required");
+        return;
+      }
+      if (request.method === "resources/subscribe") subscriptions.add(uri);
+      else subscriptions.delete(uri);
+      reply(request.id, {});
       return;
     }
     if (request.method === "ping" && hasId) {
@@ -1143,7 +1328,18 @@ function createWarmingHandler(warmUp, writeJson, options = {}) {
     forward(request, jsonText);
   }
 
-  return { handle, idle: () => backendQueue, begin, getPhase: () => phase };
+  return {
+    handle,
+    // Called when stdin ends: no more notices, then drain queued requests.
+    idle: () => {
+      changePoller?.stop();
+      return backendQueue;
+    },
+    begin,
+    getPhase: () => phase,
+    subscriptions,
+    clientReady: () => clientInitialized,
+  };
 }
 
 async function warmUpService() {
@@ -1242,5 +1438,6 @@ module.exports = {
   deriveResourceNames,
   createMcpMessageHandler,
   createWarmingHandler,
+  createChangePoller,
   postMcpJson,
 };

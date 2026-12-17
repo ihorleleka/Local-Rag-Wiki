@@ -5,18 +5,18 @@ const path = require("path");
 // Single source of truth for the shared release version. Both kb-service and
 // wiki-kit ride the same Git tag (see the repository README "Versioning"), so
 // the image tag, current service version, and reported wiki-kit version all
-// derive from this constant. Schema 7 / tool contract 9 is the current
+// derive from this constant. Schema 8 / tool contract 10 is the current
 // compatibility line, so only the current release is supported; older images
 // classify as incompatible rather than merely outdated.
-const CURRENT_SERVICE_VERSION = "0.5.2";
+const CURRENT_SERVICE_VERSION = "0.6.0";
 const IMAGE_REPOSITORY = "ihorleleka/project-rag-wiki";
 const DEFAULT_IMAGE = `${IMAGE_REPOSITORY}:${CURRENT_SERVICE_VERSION}`;
 
 const SERVICE_COMPATIBILITY = Object.freeze({
   [CURRENT_SERVICE_VERSION]: Object.freeze({
-    indexSchemaVersion: 7,
-    minimumMcpToolContractVersion: 9,
-    maximumMcpToolContractVersion: 9,
+    indexSchemaVersion: 8,
+    minimumMcpToolContractVersion: 10,
+    maximumMcpToolContractVersion: 10,
     requiredTools: Object.freeze([
       "wiki_search",
       "wiki_read",

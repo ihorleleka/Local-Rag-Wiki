@@ -90,6 +90,15 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(settings.reranker_model_path, "/opt/reranker")
         self.assertEqual(settings.reranker_top_n, 12)
 
+    def test_resource_page_size_is_clamped_to_a_minimum(self) -> None:
+        with TemporaryDirectory() as tmpdir, temporary_env(
+            KB_WIKI_ROOT=str(Path(tmpdir) / "wiki"),
+            KB_RESOURCE_PAGE_SIZE="5",
+        ):
+            settings = Settings.load()
+
+        self.assertEqual(settings.resource_page_size, 50)
+
 
 if __name__ == "__main__":
     unittest.main()
