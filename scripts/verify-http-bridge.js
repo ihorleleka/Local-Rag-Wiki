@@ -620,6 +620,15 @@ test("change poller: updated sends updated only for subscribed uris, once each",
   assert.deepEqual(sent, [updatedNotice("wiki://notes/a.md"), updatedNotice("wiki://tree"), updatedNotice("wiki://graph")]);
 });
 
+test("change poller: a refreshed (no note changed) event updates the queue, no list_changed", async () => {
+  const { poller, queue, sent } = stubPoller({ subscribed: ["wiki://notes/a.md", "wiki://verification", "wiki://schema"] });
+  const refreshed = { seq: 2, kind: "refreshed", path: "", uri: "wiki://verification" };
+  queue.push(changes(1), changes(2, [refreshed]));
+  await poller.pollOnce();
+  await poller.pollOnce();
+  assert.deepEqual(sent, [updatedNotice("wiki://verification"), updatedNotice("wiki://schema")]);
+});
+
 test("change poller: reset sends list_changed and every subscription", async () => {
   const { poller, queue, sent } = stubPoller({ subscribed: ["wiki://notes/a.md", "wiki://schema"] });
   queue.push(changes(5), { epoch: "epoch-2", seq: 1, events: [], reset: true }, { epoch: "epoch-2", seq: 1, events: [], reset: false });

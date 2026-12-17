@@ -92,6 +92,43 @@ every parsed relation, including dangling and self ones, while the graph's
 `counts.relations` counts resolved, non-self relations), and the bridge sends
 `resources/updated` for `wiki://graph` when notes change. MCP tool contract: 10.
 
+### Verification
+
+Notes may carry a frontmatter `verification:` block (`commit`, `date`, `by`,
+`result`, `scope`), written by `wiki_verify`. During each indexing pass the
+indexer compares every anchor of a note with a block between its recorded commit
+and git HEAD (committed changes only; anchors inside the wiki folder are ignored;
+a deleted or renamed anchor counts as changed), with one `git diff` per distinct
+commit per pass. A missing, unknown or shallow-cloned commit gives
+`baseline_unavailable`, never an error. Each pass now reads git state fresh;
+previously it was read once per process, so a long-running container ignored new
+commits (fixed).
+
+The queue (`wiki://verification` and the schema report's `verification` key:
+`queue` and `counts`) holds active or status-less notes with reasons
+`evidence_changed`, `dependency_changed`, `uncertain`, `never_verified`, `stale`
+and `baseline_unavailable`. Dependencies propagate one hop over `depends_on` and
+`implements`, entity targets expanding to the notes declaring them. The queue is
+built from the stored per-note verification state and the graph, and cached per
+store revision. Search results and the schema report's per-file entries carry
+the queue's `verification_reasons`. Staleness uses the note's normalised kind
+(inferred from its sections when `kind` is missing), as packets do. Notes
+without a block keep the old transient previous-pass hint and are never queued
+for a changed anchor (they can still be queued as `never_verified` or `stale`).
+
+Detection runs on indexing passes. Besides the startup pass, the watcher reads
+git HEAD (`git rev-parse HEAD`) every `KB_WATCH_INTERVAL_SECONDS`; when it moves,
+it requests one full pass, so a commit reaches the queue within one watch
+interval while the service runs. Unchanged notes take the fast path (no
+re-embedding unless their reasons change). When such a pass changes the store
+without changing any note, the service records a `refreshed` change event for
+`wiki://verification` (empty `path`), so the bridge sends `resources/updated`
+to subscribers of the queue and the aggregate resources, without
+`list_changed`. With `KB_WATCH_INTERVAL_SECONDS=0` there is no watcher and no
+HEAD polling: commits are picked up only at startup. Outside a git checkout
+HEAD is never read successfully and no pass is requested. Index schema 9, MCP
+tool contract 11.
+
 ### Index store
 
 The service keeps its index under `KB_ROOT`. `index.db` (SQLite, WAL) holds the
@@ -134,7 +171,8 @@ reindex 0.083 s, 0.107 s.
 minimum 50, with `nextCursor`; the size applies to every list the service
 serves, not only resources) and cached until the index changes. After each successful
 reindex the service records note changes (created, updated, deleted; a rename is
-a delete plus a create) in a bounded in-memory log of about 256 entries, served
+a delete plus a create), or a `refreshed` event for `wiki://verification` when
+the store changed but no note did, in a bounded in-memory log of about 256 entries, served
 at plain HTTP `GET /changes` next to `/health` (not an MCP tool). The runner
 advertises `resources: {listChanged: true, subscribe: true}`, keeps
 `resources/subscribe` state itself, and once the service is ready polls

@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import importlib
+import json
 import os
 import sqlite3
+import subprocess
 import sys
 import types
 import unittest
@@ -127,6 +129,7 @@ class ContextPacketTests(unittest.TestCase):
                 chunk_tokens=32,
             )
             index = self.indexer_module.KnowledgeIndex(settings)
+            self.addCleanup(index.close)
 
             result = index.reindex()
 
@@ -156,6 +159,7 @@ class ContextPacketTests(unittest.TestCase):
                 chunk_tokens=32,
             )
             index = self.indexer_module.KnowledgeIndex(settings)
+            self.addCleanup(index.close)
             index.reindex()
             embed_call_count = len(index.provider.embed_calls)
 
@@ -187,6 +191,7 @@ class ContextPacketTests(unittest.TestCase):
                 embedding_batch_size=3,
             )
             index = self.indexer_module.KnowledgeIndex(settings)
+            self.addCleanup(index.close)
             index.reindex()
             self.assertTrue(index.provider.embed_calls)
             self.assertTrue(all(len(call) <= 3 for call in index.provider.embed_calls))
@@ -222,6 +227,7 @@ class ContextPacketTests(unittest.TestCase):
                 chunk_tokens=32,
             )
             index = self.indexer_module.KnowledgeIndex(settings)
+            self.addCleanup(index.close)
             index.reindex()
 
             (wiki_root / "owner.md").write_text("# Owner\n\nchanged\n", encoding="utf-8")
@@ -245,6 +251,7 @@ class ContextPacketTests(unittest.TestCase):
                 chunk_tokens=32,
             )
             index = self.indexer_module.KnowledgeIndex(settings)
+            self.addCleanup(index.close)
             cancel = __import__("threading").Event()
             cancel.set()
             progress = []
@@ -270,6 +277,7 @@ class ContextPacketTests(unittest.TestCase):
                 merge_adjacent_window=0,
             )
             index = self.indexer_module.KnowledgeIndex(settings)
+            self.addCleanup(index.close)
 
             self.assertEqual(index.search("owner contract", top_k=10_000), [])
             self.assertEqual(index.collection.query_calls[-1]["n_results"], 60)
@@ -283,6 +291,7 @@ class ContextPacketTests(unittest.TestCase):
                 staleness_days=90,
             )
             index = self.indexer_module.KnowledgeIndex(settings)
+            self.addCleanup(index.close)
             body = """# Image Guidance
 
 ## Use this when
@@ -351,6 +360,7 @@ Raw chunks remain available as fallback when no packet matches.
                 staleness_days=90,
             )
             index = self.indexer_module.KnowledgeIndex(settings)
+            self.addCleanup(index.close)
             body = """# Flaky Retry Investigation
 
 ## Use this when
@@ -425,6 +435,7 @@ Covers the scheduler retry path only; queue consumers not audited.
                 capture_dir="investigations",
             )
             index = self.indexer_module.KnowledgeIndex(settings)
+            self.addCleanup(index.close)
 
             result = index.capture(
                 title="Flaky Retry Root Cause",
@@ -484,6 +495,7 @@ Covers the scheduler retry path only; queue consumers not audited.
                 chunk_tokens=32,
             )
             index = self.indexer_module.KnowledgeIndex(settings)
+            self.addCleanup(index.close)
             with patch.object(self.indexer_module.frontmatter, "loads", side_effect=_yaml_frontmatter):
                 index.reindex()
                 graph = index.graph()
@@ -511,6 +523,33 @@ Covers the scheduler retry path only; queue consumers not audited.
                     [{"source": "a.md", "type": "depends_on", "target": "b.md"}],
                 )
 
+    def test_queue_cached_per_revision(self) -> None:
+        with TemporaryDirectory() as tmpdir:
+            wiki_root = Path(tmpdir) / "wiki"
+            wiki_root.mkdir()
+            (wiki_root / "a.md").write_text("# A\n\n## Summary\n\nA.\n", encoding="utf-8")
+            settings = types.SimpleNamespace(
+                wiki_root=wiki_root,
+                kb_root=Path(tmpdir) / "kb",
+                embedding_model="dummy",
+                staleness_days=90,
+                chunk_tokens=32,
+            )
+            index = self.indexer_module.KnowledgeIndex(settings)
+            self.addCleanup(index.close)
+            with patch.object(self.indexer_module.frontmatter, "loads", side_effect=_yaml_frontmatter):
+                index.reindex()
+                queue = index.verification_queue()
+                self.assertEqual([e["path"] for e in queue["queue"]], ["a.md"])
+                self.assertEqual(queue["queue"][0]["reasons"], ["never_verified"])
+                self.assertIs(index.verification_queue(), queue)
+                (wiki_root / "b.md").write_text("# B\n\n## Summary\n\nB.\n", encoding="utf-8")
+                index.reindex()
+                fresh = index.verification_queue()
+                self.assertIsNot(fresh, queue)
+                self.assertEqual([e["path"] for e in fresh["queue"]], ["a.md", "b.md"])
+                self.assertEqual(index.schema_report()["verification"], fresh)
+
     def test_tree_reports_navigable_structure_from_manifest(self) -> None:
         with TemporaryDirectory() as tmpdir:
             wiki_root = Path(tmpdir) / "wiki"
@@ -527,6 +566,7 @@ Covers the scheduler retry path only; queue consumers not audited.
                 chunk_tokens=32,
             )
             index = self.indexer_module.KnowledgeIndex(settings)
+            self.addCleanup(index.close)
             index.reindex()
 
             full = index.tree()
@@ -549,6 +589,7 @@ Covers the scheduler retry path only; queue consumers not audited.
                 staleness_days=90,
             )
             index = self.indexer_module.KnowledgeIndex(settings)
+            self.addCleanup(index.close)
             body = """# Wiki Vocabulary
 
 ## Use this when
@@ -600,6 +641,7 @@ Reference notes store durable facts that are useful for retrieval but are not ru
                 staleness_days=90,
             )
             index = self.indexer_module.KnowledgeIndex(settings)
+            self.addCleanup(index.close)
             body = """## Decision
 Verify stale notes before applying them.
 
@@ -633,6 +675,7 @@ Verify stale notes before applying them.
                 staleness_days=90,
             )
             index = self.indexer_module.KnowledgeIndex(settings)
+            self.addCleanup(index.close)
             body = """# Ownership Vocabulary
 
 ## Terms
@@ -690,6 +733,7 @@ The owner contract.
                 staleness_days=90,
             )
             index = self.indexer_module.KnowledgeIndex(settings)
+            self.addCleanup(index.close)
             return index.compile_context_packet(
                 "Owner.md",
                 {"id": "owner", "kind": "reference", "status": "active", **metadata},
@@ -737,6 +781,7 @@ The owner contract.
                 staleness_days=90,
             )
             index = self.indexer_module.KnowledgeIndex(settings)
+            self.addCleanup(index.close)
             body = f"""# Hero Converter Ownership
 
 ## Use this when
@@ -779,6 +824,7 @@ The Hero owner converts Hero content into rendering models.
                 staleness_days=90,
             )
             index = self.indexer_module.KnowledgeIndex(settings)
+            self.addCleanup(index.close)
             body = f"""# {title}
 
 ## Use this when
@@ -874,7 +920,9 @@ Partial behavior.
                 embedding_model="dummy",
                 staleness_days=90,
             )
-            report = self.indexer_module.KnowledgeIndex(settings).schema_report()
+            audited = self.indexer_module.KnowledgeIndex(settings)
+            self.addCleanup(audited.close)
+            report = audited.schema_report()
 
         entry = report["files"][0]
         self.assertTrue(entry["capability_specification"])
@@ -917,6 +965,7 @@ Current behavior.
                 staleness_days=90,
             )
             index = self.indexer_module.KnowledgeIndex(settings)
+            self.addCleanup(index.close)
             accepted_snapshot = {
                 "path:README.md#": {
                     "kind": "path",
@@ -964,6 +1013,7 @@ Use typed packets.
                 staleness_days=90,
             )
             index = self.indexer_module.KnowledgeIndex(settings)
+            self.addCleanup(index.close)
             report = index.schema_report()
 
         self.assertEqual(report["schema_version"], self.indexer_module.INDEX_SCHEMA_VERSION)
@@ -994,6 +1044,7 @@ Use typed packets.
                 staleness_days=90,
             )
             index = self.indexer_module.KnowledgeIndex(settings)
+            self.addCleanup(index.close)
             with patch.object(self.indexer_module.frontmatter, "loads", side_effect=_yaml_frontmatter):
                 return index.schema_report()
 
@@ -1061,6 +1112,7 @@ Use typed packets.
                 staleness_days=90,
             )
             index = self.indexer_module.KnowledgeIndex(settings)
+            self.addCleanup(index.close)
             anchor = EvidenceAnchor("README.md", "path", "README.md", "", True, "new", "clean")
             changed = EvidenceReport(1, (anchor,), changed_targets=("README.md",))
             def parse_frontmatter(raw: str):
@@ -1124,6 +1176,7 @@ Use typed packets.
                 note_max_lines=20,
             )
             index = self.indexer_module.KnowledgeIndex(settings)
+            self.addCleanup(index.close)
             report = index.schema_report()
 
         self.assertEqual(report["summary"]["max_note_lines"], 20)
@@ -1162,7 +1215,9 @@ Evidence warning fixture.
                 staleness_days=90,
                 evidence_max_anchors=2,
             )
-            report = self.indexer_module.KnowledgeIndex(settings).schema_report()
+            audited = self.indexer_module.KnowledgeIndex(settings)
+            self.addCleanup(audited.close)
+            report = audited.schema_report()
 
         evidence_issues = [
             issue for issue in report["files"][0]["issues"] if "evidence" in issue["code"]
@@ -1328,7 +1383,9 @@ class WikiPathSafetyTests(unittest.TestCase):
             embedding_model="dummy",
             staleness_days=90,
         )
-        return self.indexer_module.KnowledgeIndex(settings), wiki_root
+        index = self.indexer_module.KnowledgeIndex(settings)
+        self.addCleanup(index.close)
+        return index, wiki_root
 
     def assert_rejected_for_read_and_write(self, index, path: str) -> None:
         with self.assertRaises(ValueError, msg=f"read accepted unsafe path: {path}"):
@@ -1389,6 +1446,108 @@ class WikiPathSafetyTests(unittest.TestCase):
             self.assertFalse((wiki_root / "absent.md").exists())
             with self.assertRaises(ValueError):
                 index.edit_doc("../outside.md", "x", "y")
+
+    NOTE = "---\ntitle: T\nkind: component\nlast_verified: 2020-01-01\n---\n# T\n\nBody.\n"
+
+    def make_git_index(self, root: Path):
+        for args in (("init",), ("config", "user.email", "v@example.test"), ("config", "user.name", "V")):
+            subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True)
+        index, wiki_root = self.make_index(root)
+        (root / "src.txt").write_text("code\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(root), "add", "."], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(root), "commit", "-m", "init"], check=True, capture_output=True)
+        head = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+        ).stdout.strip()
+        return index, wiki_root, head
+
+    def _frontmatter(self):
+        return patch.object(self.indexer_module.frontmatter, "loads", side_effect=_yaml_frontmatter)
+
+    def test_verify_confirmed_writes_block_and_last_verified(self) -> None:
+        with TemporaryDirectory() as tmpdir, self._frontmatter():
+            index, wiki_root, head = self.make_git_index(Path(tmpdir))
+            index.write_doc("n.md", self.NOTE)
+            result = index.verify_doc("n.md", "confirmed", "  routes checked  ")
+            today = date.today().isoformat()
+            expected = {"commit": head, "date": today, "by": "agent", "result": "confirmed", "scope": "routes checked"}
+            self.assertEqual(result, {"status": "ok", "path": "n.md", "verification": expected})
+            text = (wiki_root / "n.md").read_text(encoding="utf-8")
+            meta = _yaml_frontmatter(text).metadata
+            self.assertEqual(meta["verification"], expected)
+            self.assertEqual(str(meta["last_verified"]), today)
+            self.assertTrue(text.endswith("# T\n\nBody.\n"))
+
+    def test_verify_uncertain_keeps_last_verified(self) -> None:
+        with TemporaryDirectory() as tmpdir, self._frontmatter():
+            index, wiki_root, _ = self.make_git_index(Path(tmpdir))
+            index.write_doc("n.md", self.NOTE)
+            index.verify_doc("n.md", "uncertain", "could not tell")
+            meta = _yaml_frontmatter((wiki_root / "n.md").read_text(encoding="utf-8")).metadata
+            self.assertEqual(str(meta["last_verified"]), "2020-01-01")
+            self.assertEqual(meta["verification"]["result"], "uncertain")
+
+    def test_verify_replaces_human_block(self) -> None:
+        with TemporaryDirectory() as tmpdir, self._frontmatter():
+            index, wiki_root, head = self.make_git_index(Path(tmpdir))
+            human = "---\ntitle: T\nverification:\n  commit: abc\n  date: 2020-01-01\n  by: human\n  result: confirmed\n  scope: old\n---\nBody\n"
+            index.write_doc("n.md", human)
+            index.verify_doc("n.md", "confirmed", "new scope")
+            meta = _yaml_frontmatter((wiki_root / "n.md").read_text(encoding="utf-8")).metadata
+            self.assertEqual(meta["verification"]["by"], "agent")
+            self.assertEqual(meta["verification"]["commit"], head)
+            self.assertEqual(meta["verification"]["scope"], "new scope")
+
+    def test_verify_conflicts(self) -> None:
+        with TemporaryDirectory() as tmpdir, self._frontmatter():
+            index, wiki_root, _ = self.make_git_index(Path(tmpdir))
+            index.write_doc("plain.md", "# No frontmatter\n")
+            index.write_doc("pend.md", "---\ntitle: P\nstatus: Pending\n---\nBody\n")
+            before = {name: (wiki_root / name).read_bytes() for name in ("plain.md", "pend.md")}
+            self.assertEqual(index.verify_doc("gone.md", "confirmed", "x")["reason"], "not_found")
+            self.assertEqual(index.verify_doc("plain.md", "confirmed", "x")["reason"], "no_frontmatter")
+            self.assertEqual(index.verify_doc("pend.md", "confirmed", "x"), {"status": "conflict", "reason": "pending_note", "path": "pend.md"})
+            self.assertEqual(before, {name: (wiki_root / name).read_bytes() for name in before})
+            self.assertFalse((wiki_root / "gone.md").exists())
+
+    def test_verify_rejects_bad_input(self) -> None:
+        with TemporaryDirectory() as tmpdir, self._frontmatter():
+            index, wiki_root, _ = self.make_git_index(Path(tmpdir))
+            index.write_doc("n.md", self.NOTE)
+            for result, scope in (("maybe", "x"), ("confirmed", "  "), ("confirmed", "x" * 201)):
+                with self.assertRaises(ValueError):
+                    index.verify_doc("n.md", result, scope)
+            self.assertEqual((wiki_root / "n.md").read_text(encoding="utf-8"), self.NOTE)
+
+    def test_verify_outside_git_omits_commit(self) -> None:
+        with TemporaryDirectory() as tmpdir, self._frontmatter():
+            index, wiki_root = self.make_index(Path(tmpdir))
+            index.write_doc("n.md", self.NOTE)
+            with patch("kb_service.evidence.subprocess.run", side_effect=FileNotFoundError):
+                result = index.verify_doc("n.md", "confirmed", "x")
+            self.assertEqual(result["status"], "ok")
+            self.assertNotIn("commit", result["verification"])
+            meta = _yaml_frontmatter((wiki_root / "n.md").read_text(encoding="utf-8")).metadata
+            self.assertNotIn("commit", meta["verification"])
+
+    def test_queue_cache_rebuilds_on_a_new_day(self) -> None:
+        with TemporaryDirectory() as tmpdir, self._frontmatter():
+            root = Path(tmpdir)
+            index, _, _ = self.make_git_index(root)
+            index.settings.chunk_tokens = 32
+            index.write_doc("n.md", "---\ntitle: T\n---\n# T\n\n## Summary\n\nS.\n")
+            index.reindex()
+            first = index.verification_queue()
+            self.assertIs(index.verification_queue(), first)
+            real = self.indexer_module.date
+
+            class Tomorrow(real):
+                @classmethod
+                def today(cls):
+                    return real.today() + timedelta(days=1)
+
+            with patch.object(self.indexer_module, "date", Tomorrow):
+                self.assertIsNot(index.verification_queue(), first)
 
     def test_concurrent_edits_cannot_both_replace_stale_text(self) -> None:
         with TemporaryDirectory() as tmpdir:
@@ -1494,6 +1653,7 @@ class WikiPathSafetyTests(unittest.TestCase):
                 merge_adjacent_window=0,
             )
             index = self.indexer_module.KnowledgeIndex(settings)
+            self.addCleanup(index.close)
             index.write_doc("alpha.md", "# Alpha\n\nAlpha unique_alpha details.\n")
             index.write_doc("beta.md", "# Beta\n\nBeta unique_beta details.\n")
             index.reindex()
@@ -1601,6 +1761,7 @@ class WikiPathSafetyTests(unittest.TestCase):
                 chunk_tokens=32,
             )
             index = self.indexer_module.KnowledgeIndex(settings)
+            self.addCleanup(index.close)
             created = index.write_doc("owner.md", "# Owner\n\nOwner details.\n")
             index.reindex()
 
@@ -1685,6 +1846,7 @@ class StoreUpgradeTests(unittest.TestCase):
             )
 
             index = self.indexer_module.KnowledgeIndex(settings)
+            self.addCleanup(index.close)
             index.reindex()
 
             self.assertFalse((settings.kb_root / "manifest.json").exists())
@@ -1744,6 +1906,7 @@ class StoreUpgradeTests(unittest.TestCase):
             )
 
             index = self.indexer_module.KnowledgeIndex(settings)
+            self.addCleanup(index.close)
 
             self.assertEqual(index.store.store_version(), STORE_VERSION)
             self.assertEqual(index._read_manifest()["files"], {})
@@ -1891,6 +2054,385 @@ class VectorStoreRecoveryTests(unittest.TestCase):
         self.assertEqual(result, {"changed": 12})
         index.client.delete_collection.assert_called_once_with("wiki_chunks")
         index._reindex_unlocked.assert_called_once()
+
+
+class VerificationStateTests(unittest.TestCase):
+    def setUp(self) -> None:
+        install_fakes()
+        sys.modules.pop("kb_service.indexer", None)
+        self.indexer_module = importlib.import_module("kb_service.indexer")
+        patcher = patch.object(self.indexer_module.frontmatter, "loads", side_effect=_yaml_frontmatter)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    @staticmethod
+    def git(root: Path, *args: str) -> str:
+        done = subprocess.run(
+            ["git", "-C", str(root), *args], check=True, capture_output=True, text=True
+        )
+        return done.stdout.strip()
+
+    def commit_all(self, root: Path, message: str) -> str:
+        self.git(root, "add", ".")
+        self.git(root, "commit", "-m", message)
+        return self.git(root, "rev-parse", "HEAD")
+
+    def make_repo(self, root: Path) -> str:
+        self.git(root, "init")
+        self.git(root, "config", "user.email", "t@example.test")
+        self.git(root, "config", "user.name", "T")
+        (root / "src").mkdir()
+        (root / "wiki").mkdir()
+        (root / "src" / "a.py").write_text("a = 1\n", encoding="utf-8")
+        (root / "src" / "b.py").write_text("b = 1\n", encoding="utf-8")
+        return self.commit_all(root, "initial")
+
+    def note_text(self, block: str | None, evidence: str = "src/a.py") -> str:
+        head = "---\nid: n\nkind: decision\nstatus: active\n"
+        head += f"last_verified: {date.today().isoformat()}\n"
+        if block is not None:
+            head += block
+        return head + (
+            "---\n\n## Use this when\nChoosing.\n\n## Decision\nUse it.\n\n"
+            "## Rationale\nIt works.\n\n## Consequences\nNone.\n\n"
+            f"## Evidence\n- {evidence}\n\n## Retrieval hints\n- choose\n"
+        )
+
+    @staticmethod
+    def block(commit: str | None, result: str = "confirmed", by: str = "agent") -> str:
+        lines = ["verification:"]
+        if commit is not None:
+            lines.append(f"  commit: {commit}")
+        lines += [f"  date: {date.today().isoformat()}", f"  by: {by}", f"  result: {result}", "  scope: checked"]
+        return "\n".join(lines) + "\n"
+
+    def make_index(self, root: Path):
+        settings = types.SimpleNamespace(
+            wiki_root=root / "wiki",
+            repository_root=root,
+            kb_root=root / "kb",
+            embedding_model="dummy",
+            staleness_days=90,
+            chunk_tokens=32,
+        )
+        index = self.indexer_module.KnowledgeIndex(settings)
+        self.addCleanup(index.close)
+        return index
+
+    @staticmethod
+    def write_note(root: Path, text: str, name: str = "n.md") -> None:
+        (root / "wiki" / name).write_bytes(text.encode("utf-8"))
+
+    @staticmethod
+    def state(index, rel: str = "n.md") -> dict:
+        return index._read_manifest()["files"][rel]["verification_state"]
+
+    @staticmethod
+    def packet(index, rel: str = "n.md") -> dict:
+        found = None
+        for call in index.collection.add_calls:
+            for meta in call["metadatas"]:
+                if meta.get("record_type") == "packet" and meta["source_file"] == rel:
+                    found = json.loads(meta["context_packet"])
+        assert found is not None
+        return found
+
+    def verified_repo(self, root: Path, block_result: str = "confirmed"):
+        base = self.make_repo(root)
+        self.write_note(root, self.note_text(self.block(base, block_result)))
+        self.commit_all(root, "note")
+        index = self.make_index(root)
+        index.reindex()
+        return base, index
+
+    def test_block_at_head_has_no_reasons(self) -> None:
+        with TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            base, index = self.verified_repo(root)
+            state = self.state(index)
+            self.assertEqual(state["baseline"], "ok")
+            self.assertEqual(state["reasons"], [])
+            self.assertEqual(state["commit"], base)
+            self.assertTrue(state["has_block"])
+            self.assertEqual(self.packet(index)["verification_reasons"], [])
+            self.assertFalse(self.packet(index)["verification_required"], self.packet(index)["gaps"])
+
+    def test_committed_anchor_change_sets_evidence_changed(self) -> None:
+        with TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _, index = self.verified_repo(root)
+            (root / "src" / "a.py").write_text("a = 2\n", encoding="utf-8")
+            self.commit_all(root, "change a")
+            index.reindex()
+            packet = self.packet(index)
+            self.assertIs(packet["verification_required"], True)
+            self.assertEqual(packet["verification_reasons"], ["evidence_changed"])
+            self.assertEqual(self.state(index)["changed_anchors"], ["src/a.py"])
+
+    def test_verify_then_reindex_clears_queue(self) -> None:
+        with TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _, index = self.verified_repo(root)
+            (root / "src" / "a.py").write_text("a = 2\n", encoding="utf-8")
+            self.commit_all(root, "change a")
+            index.reindex()
+            self.assertEqual(index.verification_queue()["queue"][0]["reasons"], ["evidence_changed"])
+            result = index.verify_doc("n.md", "confirmed", "re-checked a.py")
+            self.assertEqual(result["status"], "ok")
+            self.commit_all(root, "verify")
+            index.reindex()
+            self.assertEqual(index.verification_queue()["queue"], [])
+
+    def test_evidence_changed_survives_reindex_and_restart(self) -> None:
+        with TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _, index = self.verified_repo(root)
+            (root / "src" / "a.py").write_text("a = 2\n", encoding="utf-8")
+            self.commit_all(root, "change a")
+            index.reindex()
+            self.assertEqual(index.reindex()["changed"], 0)
+            self.assertEqual(index.reindex()["changed"], 0)
+            self.assertEqual(self.state(index)["reasons"], ["evidence_changed"])
+            restarted = self.make_index(root)
+            restarted.reindex()
+            self.assertEqual(self.state(restarted)["reasons"], ["evidence_changed"])
+            self.assertEqual(self.state(restarted)["changed_anchors"], ["src/a.py"])
+            restarted.close()
+
+    def test_uncertain_result_queues(self) -> None:
+        with TemporaryDirectory() as tmpdir:
+            _, index = self.verified_repo(Path(tmpdir), "uncertain")
+            self.assertEqual(self.state(index)["reasons"], ["uncertain"])
+            self.assertTrue(self.packet(index)["verification_required"])
+
+    def test_unknown_commit_is_baseline_unavailable(self) -> None:
+        with TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            self.make_repo(root)
+            self.write_note(root, self.note_text(self.block("deadbeef")))
+            index = self.make_index(root)
+            index.reindex()
+            state = self.state(index)
+            self.assertEqual(state["baseline"], "unavailable")
+            self.assertEqual(state["reasons"], ["baseline_unavailable"])
+            self.assertEqual(state["changed_anchors"], [])
+
+    def test_missing_commit_is_baseline_unavailable(self) -> None:
+        with TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            self.make_repo(root)
+            self.write_note(root, self.note_text(self.block(None)))
+            index = self.make_index(root)
+            index.reindex()
+            self.assertEqual(self.state(index)["reasons"], ["baseline_unavailable"])
+
+    def test_numeric_and_empty_commits_are_baseline_unavailable(self) -> None:
+        for raw in ("12345e6", '""', "1234567"):
+            with self.subTest(raw=raw), TemporaryDirectory() as tmpdir:
+                root = Path(tmpdir)
+                self.make_repo(root)
+                self.write_note(root, self.note_text(self.block(raw)))
+                index = self.make_index(root)
+                index.reindex()
+                self.assertEqual(self.state(index)["reasons"], ["baseline_unavailable"])
+
+    def test_not_a_git_checkout_is_baseline_unavailable(self) -> None:
+        with TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            (root / "wiki").mkdir()
+            self.write_note(root, self.note_text(self.block("abc1234")))
+            index = self.make_index(root)
+            index.reindex()
+            state = self.state(index)
+            self.assertEqual(state["reasons"], ["baseline_unavailable"])
+            self.assertIsNone(state["head"])
+
+    def test_uncertain_and_changed_evidence_keep_queue_order(self) -> None:
+        with TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _, index = self.verified_repo(root, "uncertain")
+            (root / "src" / "a.py").write_text("a = 2\n", encoding="utf-8")
+            self.commit_all(root, "change a")
+            index.reindex()
+            self.assertEqual(self.state(index)["reasons"], ["evidence_changed", "uncertain"])
+
+    def test_legacy_note_change_hint_does_not_require_verification(self) -> None:
+        with TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            self.make_repo(root)
+            self.write_note(root, self.note_text(None))
+            index = self.make_index(root)
+            index.reindex()
+            (root / "src" / "a.py").write_text("a = 2\n", encoding="utf-8")
+            index.reindex()
+            packet = self.packet(index)
+            self.assertEqual(packet["evidence_state"], "changed_since_verification")
+            self.assertEqual(packet["verification_reasons"], [])
+            self.assertFalse(packet["verification_required"])
+            state = self.state(index)
+            self.assertEqual(state["baseline"], "none")
+            self.assertEqual(state["reasons"], [])
+            self.assertFalse(state["has_block"])
+
+    def test_invalid_block_reported_and_ignored(self) -> None:
+        with TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            base = self.make_repo(root)
+            self.write_note(root, self.note_text(self.block(base, by="robot")))
+            index = self.make_index(root)
+            index.reindex()
+            state = self.state(index)
+            self.assertTrue(state["has_block"])
+            self.assertFalse(state["valid"])
+            self.assertEqual(state["baseline"], "none")
+            self.assertEqual(state["reasons"], [])
+            report = index.schema_report()
+            entry = report["files"][0]
+            self.assertIn("invalid_verification", [i["code"] for i in entry["issues"]])
+            self.assertEqual(entry["verification_reasons"], [])
+
+    def test_schema_report_agrees_with_index(self) -> None:
+        with TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _, index = self.verified_repo(root)
+            (root / "src" / "a.py").write_text("a = 2\n", encoding="utf-8")
+            self.commit_all(root, "change a")
+            index.reindex()
+            report = index.schema_report()
+            entry = report["files"][0]
+            self.assertEqual(entry["verification_reasons"], ["evidence_changed"])
+            self.assertTrue(entry["verification_required"])
+            self.assertEqual(report["verification"]["queue"][0]["reasons"], ["evidence_changed"])
+
+    @staticmethod
+    def inferred_rule_note(last_verified: str) -> str:
+        # No kind frontmatter: the kind is inferred from the Rule/Do sections.
+        return (
+            f"---\nid: r\nstatus: active\nlast_verified: {last_verified}\n---\n\n"
+            "## Use this when\nWriting code.\n\n## Rule\nAlways do it.\n\n"
+            "## Do\n- it\n\n## Do not\n- skip it\n\n"
+            "## Evidence\n- src/a.py\n\n## Retrieval hints\n- rule\n"
+        )
+
+    def test_schema_report_file_reasons_are_the_queue_reasons(self) -> None:
+        with TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            base = self.make_repo(root)
+            # dependency_changed and stale come only from the queue builder.
+            self.write_note(root, self.note_text(self.block(base)))
+            self.write_note(
+                root,
+                self.note_text(None, evidence="src/b.py").replace(
+                    "id: n\n", "id: d\nrelations:\n  - depends_on: n.md\n"
+                ),
+                "dep.md",
+            )
+            self.write_note(root, self.inferred_rule_note("2020-01-01"), "old.md")
+            self.commit_all(root, "notes")
+            index = self.make_index(root)
+            index.reindex()
+            (root / "src" / "a.py").write_text("a = 2\n", encoding="utf-8")
+            self.commit_all(root, "change a")
+            index.reindex()
+            report = index.schema_report()
+            files = {entry["source_file"]: entry for entry in report["files"]}
+            queue = {entry["path"]: entry["reasons"] for entry in report["verification"]["queue"]}
+            self.assertEqual(queue["dep.md"], ["dependency_changed"])
+            for path, entry in files.items():
+                with self.subTest(path=path):
+                    self.assertEqual(entry["verification_reasons"], queue.get(path, []))
+                    if path in queue:
+                        self.assertTrue(entry["verification_required"])
+
+    def test_inferred_rule_kind_goes_stale_in_the_queue(self) -> None:
+        with TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            self.make_repo(root)
+            self.write_note(root, self.inferred_rule_note("2020-01-01"), "old.md")
+            self.write_note(root, self.inferred_rule_note(date.today().isoformat()), "fresh.md")
+            index = self.make_index(root)
+            index.reindex()
+            queue = {entry["path"]: entry for entry in index.verification_queue()["queue"]}
+            self.assertEqual(queue["old.md"]["reasons"], ["stale"])
+            self.assertEqual(queue["old.md"]["kind"], "rule")
+            self.assertNotIn("fresh.md", queue)
+
+    def test_verify_doc_reads_head_without_an_inspector(self) -> None:
+        with TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _, index = self.verified_repo(root)
+            head = self.git(root, "rev-parse", "HEAD")
+            with patch.object(
+                self.indexer_module, "EvidenceInspector", side_effect=AssertionError("full inspector")
+            ):
+                result = index.verify_doc("n.md", "confirmed", "checked")
+            self.assertEqual(result["verification"]["commit"], head)
+
+    def test_head_move_refreshes_unchanged_note(self) -> None:
+        with TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _, index = self.verified_repo(root)
+            self.assertEqual(self.state(index)["reasons"], [])
+            (root / "src" / "a.py").write_text("a = 2\n", encoding="utf-8")
+            self.commit_all(root, "change a")
+            result = index.reindex()
+            self.assertEqual(result["changed"], 1)
+            self.assertEqual(self.state(index)["reasons"], ["evidence_changed"])
+
+    def test_unrelated_commit_does_not_reprocess_verified_notes(self) -> None:
+        with TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _, index = self.verified_repo(root)
+            (root / "src" / "other.py").write_text("x = 1\n", encoding="utf-8")
+            self.commit_all(root, "unrelated")
+            self.assertEqual(index.reindex()["changed"], 0)
+
+    def test_changed_anchor_list_only_refreshes_state_without_reprocessing(self) -> None:
+        with TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            base = self.make_repo(root)
+            self.write_note(root, self.note_text(self.block(base), evidence="src/a.py\n- src/b.py"))
+            self.commit_all(root, "note")
+            index = self.make_index(root)
+            index.reindex()
+            (root / "src" / "a.py").write_text("a = 2\n", encoding="utf-8")
+            self.commit_all(root, "change a")
+            self.assertEqual(index.reindex()["changed"], 1)
+            self.assertEqual(self.state(index)["changed_anchors"], ["src/a.py"])
+            # Editing b.py reprocesses once (snapshot changes); committing it later
+            # changes only changed_anchors, which must not re-embed.
+            (root / "src" / "b.py").write_text("b = 2\n", encoding="utf-8")
+            index.reindex()
+            self.commit_all(root, "change b")
+            embeds = len(index.provider.embed_calls)
+            self.assertEqual(index.reindex()["changed"], 0)
+            self.assertEqual(len(index.provider.embed_calls), embeds)
+            self.assertEqual(self.state(index)["changed_anchors"], ["src/a.py", "src/b.py"])
+
+    def test_unmoved_head_keeps_fast_path(self) -> None:
+        with TemporaryDirectory() as tmpdir:
+            _, index = self.verified_repo(Path(tmpdir))
+            self.assertEqual(index.reindex()["changed"], 0)
+
+    def test_resolve_commit_is_memoised_per_inspector(self) -> None:
+        from kb_service.evidence import EvidenceInspector
+
+        with TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            base = self.make_repo(root)
+            inspector = EvidenceInspector(root)
+            calls = []
+            real = inspector._git
+
+            def counting(*args):
+                calls.append(args)
+                return real(*args)
+
+            inspector._git = counting
+            for _ in range(5):
+                self.assertEqual(inspector.resolve_commit(base), base)
+                self.assertIsNone(inspector.resolve_commit("deadbeef"))
+            self.assertEqual(len([c for c in calls if c[0] == "rev-parse"]), 2)
 
 
 if __name__ == "__main__":

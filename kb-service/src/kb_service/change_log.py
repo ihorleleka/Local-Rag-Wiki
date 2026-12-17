@@ -31,6 +31,17 @@ class ChangeLog:
                     }
                 )
 
+    def record_refresh(self, uri: str) -> None:
+        """Record that a derived resource changed while no note did.
+
+        Kind ``refreshed`` with an empty path: the bridge sends
+        ``resources/updated`` for its subscribers (and the aggregate resources)
+        but no ``list_changed``, since no note was created or deleted.
+        """
+        with self._lock:
+            self.seq += 1
+            self._entries.append({"seq": self.seq, "kind": "refreshed", "path": "", "uri": uri})
+
     def since(self, seq: int, epoch: str | None) -> dict[str, Any]:
         with self._lock:
             oldest = self._entries[0]["seq"] if self._entries else self.seq + 1

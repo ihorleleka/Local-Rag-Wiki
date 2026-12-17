@@ -29,7 +29,7 @@ their prompt instead of making each one search again.
 
 Managed mode uses the exposed `wiki_*` tools: `wiki_search`, `wiki_read`,
 `wiki_tree`, `wiki_schema_report`, `wiki_edit`, `wiki_write`,
-`wiki_capture`, `wiki_delete`, and `wiki_rename`. If `wiki-manager` is configured
+`wiki_capture`, `wiki_delete`, `wiki_rename`, and `wiki_verify`. If `wiki-manager` is configured
 but the tools are missing or failing, tell the user and follow
 [recovery](references/recovery.md); meanwhile read `wiki/` files directly.
 
@@ -72,13 +72,27 @@ Never add task status, test counts, logs, or file inventories.
 - Park an unverified but costly finding with `wiki_capture` (a pending note).
   Within about a week, verify it and promote the conclusion into its owner, or
   delete it. Never leave a pending note standing in for a fact.
-- Set `last_verified` only after actually checking the stated scope.
+- Record checks with `wiki_verify`, only after actually checking the stated scope.
 - Never store secrets, credentials, personal data, or raw transcripts.
 
 Where things go: `index.md` (map), `overview.md` (purpose and entrypoints),
 `architecture.md` (major decisions), `rules/` or `coding-standards.md`,
 `components/`, `features/`, `integrations/`, `operations/` runbooks, and
 `investigations/`.
+
+## Verify
+
+When asked to audit, or after changing code a note is anchored to, work the
+queue: read `wiki://verification` (or the schema report's `verification`).
+
+- Per queued note: `wiki_read` it, then `git diff <verification.commit> HEAD -- <changed_anchors>`.
+- Check the note's claims against the code, not against the diff alone.
+- Still true: `wiki_verify` with `confirmed` and a one-line `scope` of what you checked.
+- Wrong or outdated: fix it with `wiki_edit`, then `wiki_verify` `confirmed`.
+- Unclear or only partly checked: `wiki_verify` `uncertain`, saying what is unclear.
+- Never write `by: human` yourself; that value is for people.
+- Detection sees committed changes only: within one watch interval (15 s by
+  default) of a commit while the service runs, and at its start.
 
 ## Reporting
 

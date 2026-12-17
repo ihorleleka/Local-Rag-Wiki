@@ -69,7 +69,8 @@ service checks that they exist and reports when they change.
   composition roots or shared configuration. Directory and glob anchors are
   tracked only for files being added or removed, not content edits.
 - A changed anchor is a hint to re-check the claim during an audit, not a
-  failure. When you re-check and the note still holds, bump `last_verified`.
+  failure. When you re-check and the note still holds, record it with
+  `wiki_verify`.
 
 ## Status and Freshness
 
@@ -82,7 +83,39 @@ service checks that they exist and reports when they change.
 
 Age warnings (`KB_STALENESS_DAYS`, default 90) apply only to `rule` and
 `decision` notes (`KB_STALENESS_KINDS`), because those are the notes whose
-silent aging misleads. Set `last_verified` only after checking the claim.
+silent aging misleads. Record checks with `wiki_verify` only after checking the claim.
+
+## Verification Block
+
+`wiki_verify` writes an optional `verification:` block in frontmatter:
+
+```yaml
+verification:
+  commit: 3f9c2ab
+  date: YYYY-MM-DD
+  by: agent
+  result: confirmed
+  scope: what was checked, one line
+```
+
+- `commit` is the git HEAD when the check was recorded; `date` is the day;
+  `scope` is at most 200 characters. Outside a git checkout `wiki_verify`
+  records no commit, so the note stays queued as `baseline_unavailable`.
+- `by` is `agent` or `human`. `wiki_verify` always writes `agent`; `human` is
+  for people who add or keep the block by hand. Do not set it yourself.
+- `result` is `confirmed` (also sets `last_verified`) or `uncertain` (leaves
+  `last_verified` alone and says in `scope` what is unclear).
+- Git history of the note is the audit trail; each check replaces the block.
+- `wiki://verification` queues active notes with reasons: `evidence_changed`
+  (an anchor changed between `commit` and HEAD), `dependency_changed` (a note
+  it `depends_on` or `implements` has changed evidence), `uncertain`,
+  `never_verified`, `stale`, `baseline_unavailable` (`commit` missing or not in
+  this checkout). Pending, deprecated and superseded notes are not queued.
+  The queue follows a new commit within one watch interval (15 s by default)
+  while the service runs, and at startup; with the watcher disabled
+  (`KB_WATCH_INTERVAL_SECONDS=0`), only at startup.
+- Notes without a block keep the old behaviour: a changed anchor is only an
+  audit hint, and the note is never queued for it.
 
 ## Writing Safely
 

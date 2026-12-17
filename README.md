@@ -64,7 +64,12 @@ within a few seconds of the index catching up (`KB_CHANGE_POLL_MS`, default 3000
 Notes may declare `relations:` (`depends_on`, `implements`, `owns`, `supersedes`,
 `affects`) in frontmatter. `wiki://graph` serves the resulting graph of notes and
 entities, and `wiki_search` with `relations: true` adds each result's incoming and
-outgoing relations. The tool contract is version 10.
+outgoing relations. `wiki_verify` records a commit-anchored check in a note's
+`verification` frontmatter block, and `wiki://verification` lists the notes worth
+re-checking (changed evidence, changed dependencies, uncertain, never verified,
+stale); it follows a new commit within one watch interval while the service runs
+(`KB_WATCH_INTERVAL_SECONDS`, default 15; `0` disables the watcher, and then
+commits are picked up only at startup). The tool contract is version 11.
 
 Good notes are short (about 60-100 lines) and record what is expensive to
 rediscover from code:

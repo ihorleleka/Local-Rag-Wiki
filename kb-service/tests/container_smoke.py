@@ -112,7 +112,7 @@ def main() -> None:
     listed, _ = post(port, {"jsonrpc": "2.0", "id": 4, "method": "resources/list", "params": {}}, session)
     uris = [resource["uri"] for resource in listed["result"]["resources"]]
     notes = [uri for uri in uris if uri.startswith("wiki://notes/")]
-    assert "wiki://tree" in uris and "wiki://schema" in uris and "wiki://graph" in uris and notes, uris
+    assert "wiki://tree" in uris and "wiki://schema" in uris and "wiki://graph" in uris and "wiki://verification" in uris and notes, uris
     read, _ = post(port, {"jsonrpc": "2.0", "id": 5, "method": "resources/read", "params": {"uri": notes[0]}}, session)
     assert read["result"]["contents"][0]["text"], read
     graph, _ = post(port, {"jsonrpc": "2.0", "id": 6, "method": "resources/read", "params": {"uri": "wiki://graph"}}, session)

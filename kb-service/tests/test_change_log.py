@@ -26,6 +26,15 @@ class ChangeLogTests(unittest.TestCase):
         self.assertFalse(result["reset"])
         self.assertEqual(result["seq"], 1)
 
+    def test_record_refresh_names_the_resource_not_a_note(self):
+        log = ChangeLog()
+        log.record([("created", "a.md")])
+        log.record_refresh("wiki://verification")
+        self.assertEqual(
+            log.since(1, log.epoch)["events"],
+            [{"seq": 2, "kind": "refreshed", "path": "", "uri": "wiki://verification"}],
+        )
+
     def test_since_returns_only_newer_events(self):
         log = ChangeLog()
         for name in ("a.md", "b.md", "c.md"):

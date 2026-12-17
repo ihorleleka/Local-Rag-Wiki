@@ -81,7 +81,10 @@ def managed_index(settings):
     finally:
         # Release native mmap/SQLite handles before TemporaryDirectory cleanup,
         # which cannot remove open Chroma files on Windows.
-        index.client.close()
+        try:
+            index.client.close()
+        finally:
+            index.close()  # the SQLite index store; idempotent
 
 
 class RealChromaIntegrationTests(unittest.TestCase):
@@ -102,6 +105,7 @@ class RealChromaIntegrationTests(unittest.TestCase):
             startup_reindex_timeout_seconds=10,
             health_path="/health",
             mcp_path="/mcp/",
+            resource_page_size=200,
         )
 
     def test_index_search_mutation_filtering_and_conflicts(self) -> None:

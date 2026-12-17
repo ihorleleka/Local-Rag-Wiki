@@ -7,7 +7,7 @@ import sqlite3
 import threading
 import logging
 import fnmatch
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Callable
@@ -19,7 +19,14 @@ from .embeddings import OnnxMiniLmProvider
 from .atomic_io import atomic_write_text
 from .contract import INDEX_SCHEMA_VERSION
 from .graph import build_graph, entity_values, parse_relations, relations_for as _graph_relations_for, resolve_target
-from .evidence import EvidenceInspector, EvidenceReport, declared_evidence_report
+from .evidence import EvidenceInspector, EvidenceReport, declared_evidence_report, read_head_commit
+from .verification import (
+    QUEUE_REASONS,
+    VERIFICATION_RESULTS,
+    build_verification_queue,
+    parse_verification,
+    render_frontmatter_update,
+)
 from .lexical import is_identifier_like, lexical_terms
 from .reranker import load_reranker
 from .vector_store_safety import _INDEX_DATABASE_FILES, _has_collection, _quarantine
@@ -233,6 +240,7 @@ class ContextPacket:
     gaps: list[str]
     metadata: dict[str, Any]
     index_text: str
+    verification_reasons: list[str] = field(default_factory=list)
 
     @property
     def needs_verification(self) -> bool:
@@ -405,6 +413,10 @@ def _missing_wiki_links(links: list[str], indexed_paths: set[str]) -> list[str]:
     return missing
 
 
+# State fields that reach the packet; head and changed_anchors do not.
+_PACKET_STATE_KEYS = ("has_block", "valid", "baseline", "result", "by", "reasons")
+
+
 class KnowledgeIndex:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
@@ -422,9 +434,9 @@ class KnowledgeIndex:
         # generated capture paths cannot race. Filesystem replacement provides
         # atomic visibility to external readers.
         self._document_mutation_lock = threading.RLock()
-        self._evidence_inspector: EvidenceInspector | None = None
         self._graph_cache: tuple[str, dict[str, Any]] | None = None
         self._graph_lock = threading.Lock()
+        self._queue_cache: tuple[tuple[str, date], dict[str, Any]] | None = None
         self.reranker = load_reranker(settings)
 
     def _upgrade_store_if_needed(self) -> None:
@@ -473,15 +485,67 @@ class KnowledgeIndex:
         """Release the store's SQLite connections; safe to call more than once."""
         self.store.close()
 
-    def _get_evidence_inspector(self) -> EvidenceInspector:
-        if self._evidence_inspector is None:
-            self._evidence_inspector = EvidenceInspector(
-                getattr(self.settings, "repository_root", self.settings.wiki_root.parent),
-                int(getattr(self.settings, "evidence_max_anchors", 12)),
-                getattr(self.settings, "repository_root", self.settings.wiki_root.parent)
-                / self.settings.wiki_root.name,
-            )
-        return self._evidence_inspector
+    def _new_evidence_inspector(self) -> EvidenceInspector:
+        """Fresh inspector: git state is read at construction, so one per pass."""
+        repository_root = getattr(self.settings, "repository_root", self.settings.wiki_root.parent)
+        return EvidenceInspector(
+            repository_root,
+            int(getattr(self.settings, "evidence_max_anchors", 12)),
+            repository_root / self.settings.wiki_root.name,
+        )
+
+    @staticmethod
+    def _verification_state(
+        metadata: dict[str, Any],
+        evidence_report: EvidenceReport,
+        inspector: EvidenceInspector,
+    ) -> tuple[dict[str, Any], list[tuple[str, str]]]:
+        """The note's own verification state, and problems found parsing its block.
+
+        Own reasons only; dependency_changed, never_verified and stale come from
+        the queue builder. Never raises: any unusable baseline is "unavailable".
+        """
+        verification, problems = parse_verification(metadata)
+        state: dict[str, Any] = {
+            "has_block": "verification" in metadata,
+            "valid": verification is not None,
+            "result": None,
+            "by": None,
+            "commit": None,
+            "head": None,
+            "baseline": "none",
+            "changed_anchors": [],
+            "reasons": [],
+        }
+        if verification is None:
+            return state, problems
+        # A YAML number (commit: 1234567) is not a sha; only strings count.
+        raw_commit = metadata["verification"].get("commit")
+        commit = raw_commit.strip() or None if isinstance(raw_commit, str) else None
+        head = inspector.head_commit()
+        reasons: set[str] = set()
+        changed: tuple[str, ...] | None = None
+        if commit is not None:
+            changed = inspector.anchors_changed_since(evidence_report, commit)
+        if changed is None:
+            baseline = "unavailable"
+            reasons.add("baseline_unavailable")
+        else:
+            baseline = "ok"
+            if changed:
+                reasons.add("evidence_changed")
+        if verification.result == "uncertain":
+            reasons.add("uncertain")
+        state.update(
+            result=verification.result,
+            by=verification.by,
+            commit=commit,
+            head=head,
+            baseline=baseline,
+            changed_anchors=list(changed or ()),
+            reasons=[reason for reason in QUEUE_REASONS if reason in reasons],
+        )
+        return state, problems
 
     def _read_manifest(self) -> dict[str, Any]:
         manifest = self.store.read_manifest()
@@ -593,6 +657,7 @@ class KnowledgeIndex:
         metadata: dict[str, Any],
         body: str,
         evidence_report: EvidenceReport | None = None,
+        verification_state: dict[str, Any] | None = None,
     ) -> ContextPacket | None:
         sections = parse_semantic_sections(body)
         kind, explicit_kind = _normalise_kind(metadata.get("kind"), sections)
@@ -688,6 +753,7 @@ class KnowledgeIndex:
             remainder = len(evidence_report.changed_targets) - 4
             evidence_issues.append(f"changed: {sample}" + (f" (+{remainder} more)" if remainder > 0 else ""))
 
+        verification_reasons = list((verification_state or {}).get("reasons", []))
         schema_health = "complete" if not schema_issues else "incomplete"
         freshness_state = "unknown" if verified_date is None else ("stale" if stale else "current")
         evidence_state = evidence_report.state
@@ -697,6 +763,7 @@ class KnowledgeIndex:
             or evidence_state == "missing"
             or freshness_state == "unknown"
             or (freshness_state == "stale" and age_sensitive)
+            or bool(verification_reasons)
         )
 
         # Resolved anchor provenance lets agents cite the exact repository file,
@@ -778,6 +845,7 @@ class KnowledgeIndex:
             "last_verified": last_verified,
             "verification_required": verification_required,
             "needs_verification": verification_required,
+            "verification_reasons": verification_reasons,
             "applies_to": applies_to,
             "do": do_items,
             "do_not": do_not_items,
@@ -844,6 +912,7 @@ class KnowledgeIndex:
             gaps=gaps,
             metadata={**semantic_metadata, "context_packet": packet},
             index_text=index_text,
+            verification_reasons=verification_reasons,
         )
 
     def schema_report(self) -> dict[str, Any]:
@@ -853,7 +922,7 @@ class KnowledgeIndex:
         id_counts: dict[str, int] = {}
         max_note_lines = max(1, int(getattr(self.settings, "note_max_lines", DEFAULT_NOTE_MAX_LINES)))
 
-        evidence_inspector = self._get_evidence_inspector()
+        evidence_inspector = self._new_evidence_inspector()
         for rel_path in relative_md_paths(self.settings.wiki_root):
             rel = str(rel_path).replace("\\", "/")
             raw = (self.settings.wiki_root / rel_path).read_text(encoding="utf-8")
@@ -904,14 +973,25 @@ class KnowledgeIndex:
         pending_max_days = int(getattr(self.settings, "pending_max_days", 7))
         staleness_kinds = _staleness_kinds(self.settings)
         stale_before = date.today() - timedelta(days=self.settings.staleness_days)
+        # Per-file reasons come from the queue, as in search, so a report never
+        # disagrees with its own verification section.
+        verification_queue = self.verification_queue()
+        queue_entries = {entry["path"]: entry for entry in verification_queue["queue"]}
 
         for record in records:
             metadata = record["metadata"]
             sections = record["sections"]
             kind = str(record["kind"])
             evidence_report = record["evidence_report"]
+            verification_state, verification_problems = self._verification_state(
+                metadata, evidence_report, evidence_inspector
+            )
             packet = self.compile_context_packet(
-                record["source_file"], metadata, record["body"], evidence_report
+                record["source_file"],
+                metadata,
+                record["body"],
+                evidence_report,
+                verification_state,
             )
             missing_sections = [
                 section_label
@@ -983,6 +1063,8 @@ class KnowledgeIndex:
                 )
             for link in record["broken_links"]:
                 add_issue("warning", "broken_wiki_link", f"wiki link target not found: {link}")
+            for code, message in verification_problems:
+                add_issue("warning", code, message)
             relations, relation_problems = parse_relations(record["metadata"])
             for code, message in relation_problems:
                 add_issue("warning", code, message)
@@ -1046,6 +1128,7 @@ class KnowledgeIndex:
             if status:
                 by_status[status] = by_status.get(status, 0) + 1
 
+            queue_entry = queue_entries.get(record["source_file"])
             files.append(
                 {
                     "source_file": record["source_file"],
@@ -1059,8 +1142,11 @@ class KnowledgeIndex:
                     "schema_health": packet.schema_health if packet else "incomplete",
                     "freshness_state": packet.freshness_state if packet else "unknown",
                     "evidence_state": packet.evidence_state if packet else "missing",
-                    "verification_required": packet.verification_required if packet else True,
+                    "verification_required": (
+                        (packet.verification_required if packet else True) or queue_entry is not None
+                    ),
                     "needs_verification": packet.needs_verification if packet else True,
+                    "verification_reasons": list(queue_entry["reasons"]) if queue_entry else [],
                     "gaps": packet.gaps if packet else ["packet not compiled"],
                     "missing_sections": missing_sections,
                     "capability_specification": capability_specification,
@@ -1093,6 +1179,7 @@ class KnowledgeIndex:
                 "by_status": dict(sorted(by_status.items())),
             },
             "files": files,
+            "verification": verification_queue,
         }
 
     @staticmethod
@@ -1249,7 +1336,7 @@ class KnowledgeIndex:
         changed = 0
         removed = 0
         removed_paths: set[str] = set()
-        evidence_inspector = self._get_evidence_inspector()
+        evidence_inspector = self._new_evidence_inspector()
 
         all_paths = [str(path).replace("\\", "/") for path in relative_md_paths(self.settings.wiki_root)]
         indexed_paths = set(all_paths)
@@ -1307,7 +1394,21 @@ class KnowledgeIndex:
                         old.get("evidence_snapshot", {}),
                         verification_updated=False,
                     )
-                    if old.get("evidence_snapshot", {}) == evidence_report.snapshot:
+                    cached_state, _ = self._verification_state(
+                        old.get("frontmatter", {}), evidence_report, evidence_inspector
+                    )
+                    old_state = old.get("verification_state") or {}
+                    if (
+                        old.get("evidence_snapshot", {}) == evidence_report.snapshot
+                        and all(
+                            old_state.get(key) == cached_state[key]
+                            for key in _PACKET_STATE_KEYS
+                        )
+                    ):
+                        # Only head/changed_anchors moved: the packet is unchanged,
+                        # so refresh the stored state without re-embedding.
+                        if old_state.get("changed_anchors") != cached_state["changed_anchors"]:
+                            old = {**old, "verification_state": cached_state}
                         current[rel] = old
                         processed += 1
                         if progress_callback:
@@ -1327,21 +1428,29 @@ class KnowledgeIndex:
                 verification_updated=bool(old and current_verified != previous_verified),
             )
 
+            verification_state, _ = self._verification_state(
+                parsed.metadata, evidence_report, evidence_inspector
+            )
             doc_record = {
                 "hash": digest,
                 "schema_version": INDEX_SCHEMA_VERSION,
+                # Normalised (inferred from sections when absent), as packets use it.
+                "kind": _normalise_kind(parsed.metadata.get("kind"), sections)[0],
                 "links": extract_links(body),
                 "frontmatter": parsed.metadata,
                 "chunk_ids": [],
                 "evidence_snapshot": evidence_report.snapshot,
                 "evidence_summary": evidence_report.summary(),
                 "evidence_items": evidence_items,
+                "verification_state": verification_state,
             }
 
             if old and old.get("chunk_ids"):
                 self.collection.delete(ids=old["chunk_ids"])
 
-            packet = self.compile_context_packet(rel, parsed.metadata, body, evidence_report)
+            packet = self.compile_context_packet(
+                rel, parsed.metadata, body, evidence_report, verification_state
+            )
             packet_texts = [packet.index_text] if packet else []
             packet_ids = [f"{rel}::packet::0"] if packet else []
             packet_metadatas = []
@@ -1949,6 +2058,35 @@ class KnowledgeIndex:
             self._graph_cache = (stamp, graph)
             return graph
 
+    def verification_queue(self) -> dict[str, Any]:
+        """Notes to re-check with reasons, from stored records; cached per manifest change."""
+        with self._graph_lock:
+            # The queue embeds today's date (staleness), so a new day rebuilds it.
+            today = date.today()
+            if self._queue_cache is not None and self._queue_cache[0] == (self.store.revision(), today):
+                return self._queue_cache[1]
+            manifest = self.store.read_manifest()
+            stamp = (manifest["revision"], today)
+            files = manifest.get("files", {})
+            notes = {
+                rel: {
+                    "frontmatter": record.get("frontmatter") or {},
+                    "kind": record.get("kind"),
+                    "verification_state": record.get("verification_state") or {},
+                }
+                for rel, record in files.items()
+            }
+            graph = build_graph({rel: note["frontmatter"] for rel, note in notes.items()})
+            queue = build_verification_queue(
+                notes,
+                graph,
+                today=today,
+                staleness_days=self.settings.staleness_days,
+                staleness_kinds=_staleness_kinds(self.settings),
+            )
+            self._queue_cache = (stamp, queue)
+            return queue
+
     def relations_for(self, path: str) -> dict[str, list[dict[str, Any]]]:
         """Outgoing and inbound relations of one note, from the cached graph."""
         return _graph_relations_for(self.graph(), path)
@@ -2219,6 +2357,45 @@ class KnowledgeIndex:
             updated = content[:start] + new_text + content[start + len(old_text):]
             atomic_write_text(target, updated)
         return {"status": "ok", "path": canonical_path}
+
+    def verify_doc(self, rel_path: str, result: str, scope: str) -> dict[str, Any]:
+        """Record an agent verification block in the note's frontmatter."""
+        target = self._resolve_wiki_markdown_path(rel_path)
+        if result not in VERIFICATION_RESULTS:
+            raise ValueError(f"result must be one of {', '.join(VERIFICATION_RESULTS)}")
+        scope = scope.strip() if isinstance(scope, str) else ""
+        if not scope or len(scope) > 200:
+            raise ValueError("scope must be a non-empty string of at most 200 characters")
+        canonical_path = target.relative_to(self.settings.wiki_root.resolve()).as_posix()
+        today = date.today().isoformat()
+        with self._document_mutation_lock:
+            if not target.exists():
+                return {"status": "conflict", "reason": "not_found", "path": canonical_path}
+            with target.open("r", encoding="utf-8", newline="") as document:
+                content = document.read()
+            try:
+                metadata = frontmatter.loads(content.lstrip("\ufeff")).metadata
+            except Exception:
+                return {"status": "conflict", "reason": "no_frontmatter", "path": canonical_path}
+            if str(metadata.get("status", "")).strip().lower() == "pending":
+                return {"status": "conflict", "reason": "pending_note", "path": canonical_path}
+            verification: dict[str, Any] = {}
+            commit = read_head_commit(
+                getattr(self.settings, "repository_root", self.settings.wiki_root.parent)
+            )
+            if commit:
+                verification["commit"] = commit
+            verification.update({"date": today, "by": "agent", "result": result, "scope": scope})
+            try:
+                updated = render_frontmatter_update(
+                    content, verification, today if result == "confirmed" else None
+                )
+            except ValueError as error:
+                if str(error) != "no_frontmatter":
+                    raise
+                return {"status": "conflict", "reason": "no_frontmatter", "path": canonical_path}
+            atomic_write_text(target, updated)
+        return {"status": "ok", "path": canonical_path, "verification": verification}
 
     @staticmethod
     def _link_targets_path(link: str, rel_path: str) -> bool:

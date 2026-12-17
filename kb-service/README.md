@@ -14,6 +14,7 @@ It indexes repository wiki notes and serves retrieval and safe write tools.
 
 - read/retrieval: `wiki_search`, `wiki_read`, `wiki_tree`, `wiki_schema_report`
 - write/maintenance: `wiki_edit`, `wiki_write`, `wiki_capture`, `wiki_delete`, `wiki_rename`
+- verification: `wiki_verify(path, result, scope)` records a commit-anchored check in the note's `verification` frontmatter block (additive). The queue of notes to re-check is the resource `wiki://verification` and the schema report's `verification` key.
 
 `wiki_search` has two depths: `"abstract"` returns one-line summaries for scanning and `"packet"` (default) returns compact context packets; `wiki_read` returns the full note. Pass `path_prefix` to scope retrieval to a directory subtree. `wiki_tree` lists notes as a directory tree with each note's kind, status and freshness.
 
@@ -26,6 +27,7 @@ The same knowledge is readable as standard MCP resources, so resource-aware clie
 - `wiki://tree` (`application/json`): the `wiki_tree` result for the whole wiki.
 - `wiki://schema` (`application/json`): the `wiki_schema_report` result.
 - `wiki://graph` (`application/json`): notes, entities and authored `relations` as `nodes`, `edges`, `dangling` and `counts`; `wiki_search(relations=true)` adds per-result `relations: {out, in}`. Tool contract 10.
+- `wiki://verification` (`application/json`): the queue of notes to re-check with reasons (`evidence_changed`, `dependency_changed`, `uncertain`, `never_verified`, `stale`, `baseline_unavailable`) and `counts`. Detection runs on indexing passes and sees committed changes only. Tool contract 11.
 - `wiki://notes/<path>` (`text/markdown`): one listed resource per indexed note, also readable through the template `wiki://notes/{path*}`.
 
 `resources/list` is paged (`KB_RESOURCE_PAGE_SIZE`, default 200, minimum 50; the size applies to every list the service serves, including tools, templates and prompts; follow `nextCursor`) and cached until the index changes. After each successful reindex the service records note changes in a bounded log (about 256 entries) served at `GET /changes`; the stdio runner polls it and turns changes into `notifications/resources/list_changed` and `notifications/resources/updated`.

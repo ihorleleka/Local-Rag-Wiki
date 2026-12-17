@@ -580,6 +580,94 @@ async function assertGraph() {
   }
 }
 
+function verifyNote(id, anchor) {
+  const placeholder = "- scripts/verify-runner.js";
+  const note = graphNote(id, [], undefined);
+  if (!note.includes(placeholder)) fail(`graphNote no longer contains the evidence line '${placeholder}'`);
+  const text = note.replace(placeholder, `- ${anchor}`);
+  if (!text.includes(`- ${anchor}`)) fail(`verifyNote did not anchor the note at ${anchor}`, text);
+  return text;
+}
+
+// wiki_verify writes the verification block at git HEAD, so the scratch
+// repository must be a git checkout with the anchor committed.
+function initScratchGitRepo(anchor) {
+  const file = path.join(SCRATCH_ROOT, anchor);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, "anchor v1\n", "utf8");
+  const git = (...args) =>
+    run("git", ["-c", "user.name=verify", "-c", "user.email=verify@example.invalid", ...args], {
+      cwd: SCRATCH_ROOT,
+    });
+  git("init", "-q");
+  git("add", anchor);
+  git("commit", "-q", "-m", "anchor");
+}
+
+async function assertVerification() {
+  const anchor = "verify-anchor/anchor.txt";
+  initScratchGitRepo(anchor);
+  const client = createClient("wiki-kit-runner-verifier-verify", "ndjson", {
+    KB_CHANGE_POLL_MS: "500",
+  });
+  let id = 1;
+  const nextId = () => ++id;
+  const call = async (name, args) => {
+    const response = await client.request(nextId(), "tools/call", { name, arguments: args });
+    assertToolCallSucceeded(response, name);
+    return response;
+  };
+  const readQueue = async () => {
+    const response = await client.request(nextId(), "resources/read", { uri: "wiki://verification" });
+    const text = response.result?.contents?.[0]?.text;
+    if (response.error || !text) fail("resources/read wiki://verification failed", JSON.stringify(response));
+    return JSON.parse(text);
+  };
+  const created = [];
+  try {
+    await client.initialize();
+    await call("wiki_tree", {});
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    const subscribed = await client.request(nextId(), "resources/subscribe", { uri: "wiki://notes/verify-check.md" });
+    if (subscribed.error) fail("resources/subscribe verify-check.md failed", JSON.stringify(subscribed));
+
+    created.push("verify-check.md");
+    await call("wiki_write", { path: "verify-check.md", content: verifyNote("verify-check", anchor) });
+    await waitForNotification(client, "notifications/resources/updated", "wiki://notes/verify-check.md");
+
+    const confirmed = await call("wiki_verify", {
+      path: "verify-check.md",
+      result: "confirmed",
+      scope: "runner verifier",
+    });
+    const outcome =
+      confirmed.result.structuredContent ?? JSON.parse(confirmed.result.content?.[0]?.text ?? "{}");
+    if (outcome.status === "conflict") fail("wiki_verify reported a conflict", JSON.stringify(outcome));
+    await waitForNotification(client, "notifications/resources/updated", "wiki://notes/verify-check.md");
+
+    const queue = await readQueue();
+    if (!Array.isArray(queue.queue) || !queue.counts) {
+      fail("wiki://verification did not include queue and counts", JSON.stringify(queue));
+    }
+    if (queue.queue.some((entry) => entry.path === "verify-check.md")) {
+      fail("A confirmed note with unchanged evidence was queued", JSON.stringify(queue.queue));
+    }
+
+    const invalid = await client.request(nextId(), "tools/call", {
+      name: "wiki_verify",
+      arguments: { path: "verify-check.md", result: "maybe", scope: "runner verifier" },
+    });
+    if (!invalid.error && !invalid.result?.isError) {
+      fail("wiki_verify accepted result 'maybe'", JSON.stringify(invalid));
+    }
+  } finally {
+    for (const created_path of created.reverse()) {
+      await call("wiki_delete", { path: created_path }).catch(() => {});
+    }
+    await client.close().catch(() => {});
+  }
+}
+
 async function main() {
   cleanup();
   prepareInstall();
@@ -684,6 +772,7 @@ async function main() {
 
     await assertResourceRefresh();
     await assertGraph();
+    await assertVerification();
     assertContainerRunning();
 
     if (inspectContainer().Id !== originalContainerId) {
@@ -707,7 +796,7 @@ async function main() {
     if (remaining.status === 0) fail("wiki-kit stop left the repository container present");
 
     console.log(
-      `verify-runner: ok (${binding.HostIp}:${binding.HostPort}, handshake ${handshakeSeconds.toFixed(2)}s, cold warm-up ${coldInitializationSeconds.toFixed(2)}s, two clients, resource refresh notices, lifecycle commands)`
+      `verify-runner: ok (${binding.HostIp}:${binding.HostPort}, handshake ${handshakeSeconds.toFixed(2)}s, cold warm-up ${coldInitializationSeconds.toFixed(2)}s, two clients, resource refresh notices, verification, lifecycle commands)`
     );
   } finally {
     await clientA.close().catch(() => {});

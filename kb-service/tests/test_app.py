@@ -38,6 +38,16 @@ class DummySearchResult:
     context: str
 
 
+async def poll_until(condition, timeout=5.0):
+    """Poll until ``condition()`` holds; returns whether it did within the timeout."""
+    deadline = time.monotonic() + timeout
+    while not condition():
+        if time.monotonic() >= deadline:
+            return False
+        await asyncio.sleep(0.005)
+    return True
+
+
 class DummyKnowledgeIndex:
     last_instance: "DummyKnowledgeIndex | None" = None
 
@@ -53,6 +63,8 @@ class DummyKnowledgeIndex:
         self.docs = {"wiki/page.md": "document body"}
         self.indexed_hashes: dict[str, str] = {}
         self.graph_calls = 0
+        self.queue_calls = 0
+        self.queue = {"queue": [], "counts": {}}
         self.search_results = [DummySearchResult("wiki/page.md", "0", 0.91, "result context")]
         DummyKnowledgeIndex.last_instance = self
 
@@ -98,6 +110,10 @@ class DummyKnowledgeIndex:
             "counts": {"notes": 3, "entities": 0, "relations": 2},
         }
 
+    def verification_queue(self):
+        self.queue_calls += 1
+        return self.queue
+
     def relations_for(self, path):
         return {
             "out": [{"type": "depends_on", "target": "wiki/other.md", "target_type": "note"}],
@@ -122,7 +138,13 @@ class DummyKnowledgeIndex:
         }
 
     def schema_report(self):
-        return {"schema_version": 4, "total_files": 1, "summary": {"files_with_issues": 0}, "files": []}
+        return {
+            "schema_version": 4,
+            "total_files": 1,
+            "summary": {"files_with_issues": 0},
+            "files": [],
+            "verification": self.queue,
+        }
 
     def write_doc(self, path, content):
         self.write_calls.append((path, content))
@@ -132,6 +154,9 @@ class DummyKnowledgeIndex:
     def edit_doc(self, path, old_text, new_text):
         self.docs[path] = self.docs[path].replace(old_text, new_text)
         return {"status": "ok", "path": path}
+
+    def verify_doc(self, path, result, scope):
+        return {"status": "ok", "path": path, "verification": {"result": result, "scope": scope}}
 
     def delete_doc(self, path):
         self.delete_calls.append(path)
@@ -242,6 +267,7 @@ class ResourceTests(AppTestCase):
                 "wiki://tree": "application/json",
                 "wiki://schema": "application/json",
                 "wiki://graph": "application/json",
+                "wiki://verification": "application/json",
                 "wiki://notes/wiki/page.md": "text/markdown",
             },
         )
@@ -332,7 +358,7 @@ class ResourceTests(AppTestCase):
         self.assertEqual(len(flat), len(set(flat)))
         self.assertEqual(
             set(flat),
-            {"wiki://tree", "wiki://schema", "wiki://graph", "wiki://notes/wiki/page.md"}
+            {"wiki://tree", "wiki://schema", "wiki://graph", "wiki://verification", "wiki://notes/wiki/page.md"}
             | {f"wiki://notes/n{number}.md" for number in range(4)},
         )
 
@@ -422,8 +448,55 @@ class ResourceTests(AppTestCase):
         graph = self.run_with_client(app, body, lifespan=False)
         self.assertEqual(graph, DummyKnowledgeIndex.last_instance.graph())
 
+    def test_verification_resource_and_schema_section(self) -> None:
+        app = self.create_app()
+        entry = {
+            "path": "wiki/page.md", "kind": "decision", "status": "active",
+            "reasons": ["never_verified"], "changed_anchors": [], "via": [], "verification": None,
+        }
+        DummyKnowledgeIndex.last_instance.queue = {"queue": [entry], "counts": {"never_verified": 1}}
+
+        async def body(client):
+            resource = json.loads((await client.read_resource("wiki://verification"))[0].text)
+            await client.call_tool("wiki_schema_report", {})
+            await asyncio.sleep(0.2)
+            report = (await client.call_tool("wiki_schema_report", {})).structured_content
+            return resource, report
+
+        resource, report = self.run_with_client(app, body)
+        self.assertEqual(resource["queue"], [entry])
+        self.assertEqual(resource["counts"], {"never_verified": 1})
+        self.assertIn("verification", report)
+        self.assertEqual(report["verification"]["counts"], {"never_verified": 1})
+
 
 class ToolTests(AppTestCase):
+    def test_search_trust_includes_dependency_reason(self) -> None:
+        app = self.create_app()
+        dummy = DummyKnowledgeIndex.last_instance
+        dummy.queue = {
+            "queue": [{
+                "path": "wiki/page.md", "kind": "reference", "status": "active",
+                "reasons": ["dependency_changed"], "changed_anchors": [], "via": ["wiki/other.md"],
+                "verification": None,
+            }],
+            "counts": {"dependency_changed": 1},
+        }
+        clean = {"kind": "reference", "summary": "S", "status": "active", "verification_required": False}
+        dummy.search_results = [packet_result("wiki/page.md", dict(clean)), packet_result("wiki/x.md", dict(clean))]
+
+        abstract = self.call(app, "wiki_search", query="q", depth="abstract")["results"]
+        self.assertEqual(abstract[0]["trust"]["verification_reasons"], ["dependency_changed"])
+        self.assertIs(abstract[0]["trust"]["verification_required"], True)
+        self.assertEqual(abstract[1]["trust"]["verification_reasons"], [])
+        self.assertIs(abstract[1]["trust"]["verification_required"], False)
+
+        packets = self.call(app, "wiki_search", query="q", depth="packet")["results"]
+        self.assertEqual(packets[0]["packet"]["verification_reasons"], ["dependency_changed"])
+        self.assertIs(packets[0]["packet"]["verification_required"], True)
+        self.assertNotIn("verification_reasons", packets[1]["packet"])
+        self.assertEqual(dummy.queue_calls, 2)
+
     def test_search_returns_chunk_results_with_source(self) -> None:
         app = self.create_app()
 
@@ -551,6 +624,7 @@ class ToolTests(AppTestCase):
                     "freshness_state": "current",
                     "evidence_state": "present",
                     "verification_required": False,
+                    "verification_reasons": [],
                 },
             },
         )
@@ -589,6 +663,7 @@ class ToolTests(AppTestCase):
         mutations = [
             ("wiki_write", {"path": "owner.md", "content": "updated"}, "write_doc"),
             ("wiki_edit", {"path": "owner.md", "old_text": "a", "new_text": "b"}, "edit_doc"),
+            ("wiki_verify", {"path": "owner.md", "result": "confirmed", "scope": "routes"}, "verify_doc"),
             ("wiki_delete", {"path": "owner.md"}, "delete_doc"),
             ("wiki_rename", {"source_path": "a.md", "destination_path": "b.md"}, "rename_doc"),
             ("wiki_capture", {"title": "Flaky", "context": "c", "findings": ["f"]}, "capture"),
@@ -670,6 +745,137 @@ class ToolTests(AppTestCase):
             refreshed = (await client.call_tool("wiki_schema_report", {})).structured_content
             self.assertEqual(refreshed["schema_version"], 4)
             self.assertFalse(refreshed["audit"]["stale"])
+
+        self.run_with_client(app, body)
+
+    def test_schema_audit_refreshes_when_the_scheduled_reindex_completes(self) -> None:
+        release = threading.Event()
+
+        class QueueIndex(DummyKnowledgeIndex):
+            revision = 0
+
+            def reindex(self, *, cancel_event=None, progress_callback=None):
+                if self.reindex_calls:  # the startup pass is not held
+                    release.wait(1)
+                    self.queue = {"queue": [{"path": "wiki/page.md", "reasons": ["uncertain"]}], "counts": {}}
+                    QueueIndex.revision += 1
+                return super().reindex()
+
+            def index_revision(self):
+                return str(QueueIndex.revision)
+
+        app = self.create_app(QueueIndex)
+
+        async def body(client):
+            await asyncio.sleep(0.05)
+            await client.call_tool(
+                "wiki_verify", {"path": "wiki/page.md", "result": "uncertain", "scope": "routes"}
+            )
+            # The audit runs while the reindex is still only scheduled.
+            await client.call_tool("wiki_schema_report", {})
+            for _ in range(100):
+                await asyncio.sleep(0.02)
+                before = (await client.call_tool("wiki_schema_report", {})).structured_content
+                if not before["audit"]["stale"]:
+                    break
+            self.assertEqual(before["verification"]["queue"], [])
+            release.set()
+            for _ in range(100):
+                await asyncio.sleep(0.02)
+                after = (await client.call_tool("wiki_schema_report", {})).structured_content
+                if after["verification"]["queue"]:
+                    break
+            self.assertEqual([e["path"] for e in after["verification"]["queue"]], ["wiki/page.md"])
+
+        self.run_with_client(app, body)
+
+
+    def test_a_write_runs_the_schema_audit_once(self) -> None:
+        class CountingIndex(DummyKnowledgeIndex):
+            audits = 0
+            revision = 0
+
+            def reindex(self, *, cancel_event=None, progress_callback=None):
+                if self.reindex_calls:
+                    CountingIndex.revision += 1
+                return super().reindex()
+
+            def schema_report(self):
+                CountingIndex.audits += 1
+                return super().schema_report()
+
+            def index_revision(self):
+                return str(CountingIndex.revision)
+
+        app = self.create_app(CountingIndex)
+
+        async def body(client):
+            await asyncio.sleep(0.05)
+            await client.call_tool("wiki_schema_report", {})  # first audit
+            audit = app.state.audit_coordinator
+            self.assertTrue(
+                await poll_until(lambda: CountingIndex.audits == 1 and not audit.snapshot()["audit"]["stale"]),
+                "first audit never finished",
+            )
+            baseline = CountingIndex.audits
+            revision = CountingIndex.revision
+            await client.call_tool("wiki_write", {"path": "components/a.md", "content": "# A\n"})
+            self.assertTrue(
+                await poll_until(lambda: CountingIndex.revision > revision), "write was never reindexed"
+            )
+            self.assertTrue(
+                await poll_until(
+                    lambda: CountingIndex.audits > baseline
+                    and audit.snapshot()["audit"]["status"] == "idle"
+                    and not audit.snapshot()["audit"]["stale"]
+                ),
+                "audit never refreshed after the reindex",
+            )
+            self.assertEqual(CountingIndex.audits - baseline, 1)
+
+        self.run_with_client(app, body)
+
+    def test_a_write_with_a_failed_reindex_leaves_the_audit_stale_until_read(self) -> None:
+        class FailingIndex(DummyKnowledgeIndex):
+            audits = 0
+            failing = False
+
+            def reindex_paths(self, paths, *, cancel_event=None, progress_callback=None):
+                raise RuntimeError("embedding failed")
+
+            def reindex(self, *, cancel_event=None, progress_callback=None):
+                if self.failing:
+                    raise RuntimeError("embedding failed")
+                return super().reindex()
+
+            def schema_report(self):
+                FailingIndex.audits += 1
+                return super().schema_report()
+
+        app = self.create_app(FailingIndex)
+        self.patch(self.app_module.LOGGER, "exception", lambda *args, **kwargs: None)
+
+        async def body(client):
+            await asyncio.sleep(0.05)
+            await client.call_tool("wiki_schema_report", {})
+            audit = app.state.audit_coordinator
+            self.assertTrue(
+                await poll_until(lambda: FailingIndex.audits == 1 and not audit.snapshot()["audit"]["stale"]),
+                "first audit never finished",
+            )
+            baseline = FailingIndex.audits
+            DummyKnowledgeIndex.last_instance.failing = True
+            await client.call_tool("wiki_write", {"path": "components/a.md", "content": "# A\n"})
+            self.assertTrue(
+                await poll_until(lambda: app.state.coordinator.snapshot()["consecutive_failures"] >= 1),
+                "the reindex never failed",
+            )
+            snap = audit.snapshot()
+            self.assertTrue(snap["audit"]["stale"])
+            self.assertEqual(FailingIndex.audits, baseline, "no audit started by the write itself")
+            await client.call_tool("wiki_schema_report", {})
+            self.assertTrue(await poll_until(lambda: FailingIndex.audits > baseline), "read did not refresh")
+            self.assertEqual(FailingIndex.audits, baseline + 1)
 
         self.run_with_client(app, body)
 
@@ -757,8 +963,8 @@ class HealthTests(AppTestCase):
     def test_version_endpoint_exposes_compatibility_contract(self) -> None:
         app = self.create_app()
         result = asyncio.run(route(app, "/version")())
-        self.assertEqual(result["index_schema_version"], 8)
-        self.assertEqual(result["mcp_tool_contract_version"], 10)
+        self.assertEqual(result["index_schema_version"], 9)
+        self.assertEqual(result["mcp_tool_contract_version"], 11)
 
 
 class ChangeTests(AppTestCase):
@@ -899,6 +1105,121 @@ class ChangeTests(AppTestCase):
         self.run_with_client(app, body)
 
 
+class SignatureIndex(DummyKnowledgeIndex):
+    """An index whose wiki files never change, so only HEAD moves can reindex."""
+
+    def wiki_signature(self):
+        return {"wiki/page.md": [1, 1]}
+
+
+class HeadWatchTests(AppTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.heads: list[str | None] = []
+        self.head_reads = 0
+
+        def read_head(root):
+            self.head_reads += 1
+            return self.heads[-1] if self.heads else None
+
+        self.patch(self.app_module, "read_head_commit", read_head)
+
+    def run_watched(self, interval, body):
+        self.patch(
+            self.app_module.Settings,
+            "load",
+            staticmethod(lambda: settings(watch_interval_seconds=interval)),
+        )
+        app = self.create_app(SignatureIndex)
+
+        async def main():
+            async with app.router.lifespan_context(app):
+                for _ in range(300):
+                    if app.state.coordinator.snapshot()["last_success_utc"]:
+                        break
+                    await asyncio.sleep(0.01)
+                await body(app, DummyKnowledgeIndex.last_instance)
+
+        asyncio.run(main())
+
+    async def wait_until(self, condition, timeout=5.0):
+        """Poll until ``condition()`` holds; returns whether it did within the timeout."""
+        deadline = time.monotonic() + timeout
+        while not condition():
+            if time.monotonic() >= deadline:
+                return False
+            await asyncio.sleep(0.005)
+        return True
+
+    async def observe(self, reads=4):
+        """Wait until the watcher has made ``reads`` more HEAD reads, so a negative assertion
+        runs after it had the chance to act (each read is followed by the reindex request)."""
+        start = self.head_reads
+        # +1: the read that follows has to start, so the previous iteration fully finished.
+        self.assertTrue(
+            await self.wait_until(lambda: self.head_reads >= start + reads + 1),
+            "watcher did not keep polling HEAD",
+        )
+
+    def test_head_move_requests_one_full_reindex(self) -> None:
+        self.heads.append("a" * 40)
+
+        async def body(app, index):
+            await self.observe()
+            self.assertEqual(index.reindex_calls, 1, "startup pass only while HEAD is still")
+            self.heads.append("b" * 40)
+            self.assertTrue(
+                await self.wait_until(lambda: index.reindex_calls >= 2), "HEAD move never reindexed"
+            )
+            await self.observe()
+            self.assertEqual(index.reindex_calls, 2, "one pass per move")
+
+        self.run_watched(0.01, body)
+
+    def test_head_read_at_startup_is_the_baseline(self) -> None:
+        self.heads.append("a" * 40)
+
+        async def body(app, index):
+            # The first watcher read equals the startup read: no extra pass.
+            await self.observe(reads=1)
+            self.assertEqual(index.reindex_calls, 1)
+
+        self.run_watched(0.01, body)
+
+    def test_not_a_git_checkout_never_requests(self) -> None:
+        async def body(app, index):
+            await self.observe()
+            self.assertEqual(index.reindex_calls, 1)
+            self.assertGreater(self.head_reads, 1)
+
+        self.run_watched(0.01, body)
+
+    def test_unreadable_head_keeps_the_last_seen_value(self) -> None:
+        self.heads.append("a" * 40)
+
+        async def body(app, index):
+            await self.observe()
+            self.heads.append(None)
+            await self.observe()
+            self.heads.append("a" * 40)
+            await self.observe()
+            self.assertEqual(index.reindex_calls, 1)
+
+        self.run_watched(0.01, body)
+
+    def test_disabled_watcher_reads_no_head(self) -> None:
+        self.heads.append("a" * 40)
+
+        async def body(app, index):
+            await asyncio.sleep(0.05)
+            self.heads.append("b" * 40)
+            await asyncio.sleep(0.05)
+            self.assertEqual(self.head_reads, 0)
+            self.assertEqual(index.reindex_calls, 1)
+
+        self.run_watched(0, body)
+
+
 class HelperTests(unittest.TestCase):
     def setUp(self) -> None:
         self.app_module = load_app_module()
@@ -989,6 +1310,79 @@ class IndexMutationCoordinatorTests(unittest.TestCase):
             await coordinator.stop()
             self.assertEqual(result["status"], "ok")
             self.assertEqual(index.paths, [{"a.md", "b.md"}])
+
+        asyncio.run(run_test())
+
+    def test_revision_change_without_note_change_records_a_verification_refresh(self) -> None:
+        class RevisionIndex:
+            def __init__(self):
+                self.revision = "r1"
+                self.hashes = {"a.md": "h1"}
+                self.next = None  # (revision, hashes) the next pass stores
+
+            def reindex(self):
+                if self.next is not None:
+                    self.revision, self.hashes = self.next
+                    self.next = None
+                return {"changed": 0}
+
+            def note_hashes(self):
+                return dict(self.hashes)
+
+            def index_revision(self):
+                return self.revision
+
+        async def run_test():
+            index = RevisionIndex()
+            coordinator = self.app_module.IndexMutationCoordinator(index)
+            coordinator.start()
+            await coordinator.request_reindex("startup")
+            same = coordinator.change_log.since(0, coordinator.change_log.epoch)
+            index.next = ("r2", {"a.md": "h1"})  # e.g. a HEAD move changed a queue reason
+            await coordinator.request_reindex("head")
+            moved = coordinator.change_log.since(same["seq"], coordinator.change_log.epoch)
+            index.next = ("r3", {"a.md": "h2"})
+            await coordinator.request_reindex("edit")
+            edited = coordinator.change_log.since(moved["seq"], coordinator.change_log.epoch)
+            await coordinator.stop()
+            self.assertEqual(same["events"], [], "an unchanged revision records nothing")
+            self.assertEqual(
+                [{k: e[k] for k in ("kind", "path", "uri")} for e in moved["events"]],
+                [{"kind": "refreshed", "path": "", "uri": "wiki://verification"}],
+            )
+            self.assertEqual([(e["kind"], e["path"]) for e in edited["events"]], [("updated", "a.md")])
+
+        asyncio.run(run_test())
+
+    def test_completion_listeners_run_after_a_successful_pass_that_changed_the_index(self) -> None:
+        class RevisionIndex:
+            def __init__(self):
+                self.revision = "r1"
+                self.fail = False
+
+            def reindex(self):
+                if self.fail:
+                    raise RuntimeError("boom")
+                return {"changed": 0}
+
+            def index_revision(self):
+                return self.revision
+
+        async def run_test():
+            index = RevisionIndex()
+            coordinator = self.app_module.IndexMutationCoordinator(index)
+            calls = []
+            coordinator.add_completion_listener(lambda: calls.append(index.revision))
+            coordinator.start()
+            await coordinator.request_reindex("startup")
+            await coordinator.request_reindex("same")
+            index.revision = "r2"
+            await coordinator.request_reindex("changed")
+            index.fail = True
+            with self.assertLogs("kb_service.app", level="ERROR"):
+                await coordinator.request_reindex("failed")
+            await coordinator.stop()
+            self.assertEqual(calls, ["r1", "r2"])
 
         asyncio.run(run_test())
 

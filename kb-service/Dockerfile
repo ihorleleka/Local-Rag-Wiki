@@ -37,8 +37,8 @@ ARG VERSION=0.0.0
 # Source of truth is src/kb_service/contract.py; CI extracts these and passes
 # them as build args, then verifies the labels match the values inside the image.
 # The defaults here are a local-build fallback only.
-ARG INDEX_SCHEMA_VERSION=8
-ARG MCP_TOOL_CONTRACT_VERSION=10
+ARG INDEX_SCHEMA_VERSION=9
+ARG MCP_TOOL_CONTRACT_VERSION=11
 LABEL org.opencontainers.image.title="kb-service" \
       org.opencontainers.image.description="Repository-scoped MCP knowledge service for Markdown wiki content." \
       org.opencontainers.image.version="${VERSION}" \

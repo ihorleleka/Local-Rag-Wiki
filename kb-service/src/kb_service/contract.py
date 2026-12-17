@@ -7,5 +7,5 @@ governs on-disk index compatibility and the tool contract version governs the
 exposed MCP tool surface.
 """
 
-INDEX_SCHEMA_VERSION = 8
-MCP_TOOL_CONTRACT_VERSION = 10
+INDEX_SCHEMA_VERSION = 9
+MCP_TOOL_CONTRACT_VERSION = 11

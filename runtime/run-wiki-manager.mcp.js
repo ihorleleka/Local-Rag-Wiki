@@ -1057,7 +1057,7 @@ function createChangePoller({
       for (const event of events) {
         if (subscriptions.has(event.uri)) updated.add(event.uri);
       }
-      for (const uri of ["wiki://tree", "wiki://schema", "wiki://graph"]) {
+      for (const uri of ["wiki://tree", "wiki://schema", "wiki://graph", "wiki://verification"]) {
         if (subscriptions.has(uri)) updated.add(uri);
       }
     }

@@ -13,7 +13,8 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-from kb_service.evidence import EvidenceInspector
+from kb_service import evidence
+from kb_service.evidence import EvidenceInspector, read_head_commit
 
 
 def git(root: Path, *args: str) -> None:
@@ -252,6 +253,167 @@ class EvidenceInspectorTests(unittest.TestCase):
 
             self.assertTrue(report.excessive_inventory)
             self.assertEqual(report.state, "present")
+
+
+def head_sha(root: Path) -> str:
+    return subprocess.run(
+        ["git", "-C", str(root), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+
+def commit_all(root: Path, message: str) -> None:
+    git(root, "add", ".")
+    git(root, "commit", "-m", message)
+
+
+class EvidenceCommitDiffTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        make_repository(self.root)
+        (self.root / "wiki").mkdir()
+        (self.root / "wiki" / "other.md").write_text("other\n", encoding="utf-8")
+        (self.root / "src" / "a.py").write_text("a = 1\n", encoding="utf-8")
+        commit_all(self.root, "add a and wiki")
+        self.c1 = head_sha(self.root)
+
+    def inspector(self) -> EvidenceInspector:
+        return EvidenceInspector(self.root, wiki_root=self.root / "wiki")
+
+    def test_head_commit_and_resolve(self) -> None:
+        inspector = self.inspector()
+        sha = inspector.head_commit()
+        self.assertRegex(sha or "", r"^[0-9a-f]{40}$")
+        self.assertEqual(inspector.resolve_commit(sha[:8]), sha)
+        self.assertIsNone(inspector.resolve_commit("deadbeef"))
+
+    def test_changed_since_detects_committed_edit_only(self) -> None:
+        (self.root / "src" / "a.py").write_text("a = 2\n", encoding="utf-8")
+        report = self.inspector().inspect(["src/a.py"])
+        # Uncommitted edit: HEAD still equals C1.
+        self.assertEqual(self.inspector().anchors_changed_since(report, self.c1), ())
+        commit_all(self.root, "edit a")
+        inspector = self.inspector()
+        self.assertEqual(
+            inspector.anchors_changed_since(inspector.inspect(["src/a.py"]), self.c1), ("src/a.py",)
+        )
+
+    def test_deleted_anchor_counts_as_changed(self) -> None:
+        report = self.inspector().inspect(["src/a.py"])
+        git(self.root, "rm", "src/a.py")
+        git(self.root, "commit", "-m", "remove a")
+        self.assertEqual(self.inspector().anchors_changed_since(report, self.c1), ("src/a.py",))
+
+    def test_structural_anchor_counts_added_or_removed_files_only(self) -> None:
+        report = self.inspector().inspect(["dir: src/"])
+        self.assertTrue(report.anchors[0].structural)
+        (self.root / "src" / "a.py").write_text("a = 2\n", encoding="utf-8")
+        commit_all(self.root, "edit a")
+        self.assertEqual(self.inspector().anchors_changed_since(report, self.c1), ())
+        (self.root / "src" / "b.py").write_text("b = 1\n", encoding="utf-8")
+        commit_all(self.root, "add b")
+        self.assertEqual(
+            self.inspector().anchors_changed_since(report, self.c1), (report.anchors[0].target,)
+        )
+
+    def test_wiki_anchors_ignored(self) -> None:
+        report = self.inspector().inspect(["wiki/other.md"])
+        self.assertEqual(report.anchors[0].target, "wiki/other.md")
+        (self.root / "wiki" / "other.md").write_text("changed\n", encoding="utf-8")
+        commit_all(self.root, "edit wiki")
+        self.assertEqual(self.inspector().anchors_changed_since(report, self.c1), ())
+
+    def test_unresolvable_commit_returns_none(self) -> None:
+        inspector = self.inspector()
+        report = inspector.inspect(["src/a.py"])
+        self.assertIsNone(inspector.changed_paths_since("deadbeef"))
+        self.assertIsNone(inspector.anchors_changed_since(report, "deadbeef"))
+
+    def test_not_git_returns_none(self) -> None:
+        with patch("kb_service.evidence.subprocess.run", side_effect=FileNotFoundError):
+            inspector = EvidenceInspector(self.root)
+            report = inspector.inspect(["src/a.py"])
+            self.assertIsNone(inspector.head_commit())
+            self.assertIsNone(inspector.anchors_changed_since(report, "abc"))
+
+    def test_read_head_commit_follows_new_commits(self) -> None:
+        self.assertEqual(read_head_commit(self.root), self.c1)
+        (self.root / "src" / "a.py").write_text("a = 2\n", encoding="utf-8")
+        commit_all(self.root, "edit a")
+        self.assertEqual(read_head_commit(self.root), head_sha(self.root))
+        self.assertNotEqual(read_head_commit(self.root), self.c1)
+
+    def test_read_head_commit_outside_git_is_none(self) -> None:
+        with TemporaryDirectory() as plain:
+            self.assertIsNone(read_head_commit(Path(plain)))
+        self.assertIsNone(read_head_commit(self.root / "missing"))
+        with patch("kb_service.evidence.subprocess.run", side_effect=FileNotFoundError):
+            self.assertIsNone(read_head_commit(self.root))
+
+    def test_one_diff_per_commit(self) -> None:
+        (self.root / "src" / "a.py").write_text("a = 2\n", encoding="utf-8")
+        commit_all(self.root, "edit a")
+        inspector = self.inspector()
+        first = inspector.inspect(["src/a.py"])
+        second = inspector.inspect(["src/Owner.cs"])
+        original = inspector._git
+        diffs: list[tuple[str, ...]] = []
+
+        def counting(*args: str):
+            if args and args[0] == "diff":
+                diffs.append(args)
+            return original(*args)
+
+        with patch.object(inspector, "_git", side_effect=counting):
+            inspector.anchors_changed_since(first, self.c1)
+            inspector.anchors_changed_since(second, self.c1)
+            inspector.anchors_changed_since(first, self.c1[:10])
+        self.assertEqual(len(diffs), 1)
+
+    def test_snapshot_excludes_files(self) -> None:
+        report = self.inspector().inspect(["src/a.py"])
+        self.assertEqual(report.anchors[0].files, ("src/a.py",))
+        for entry in report.snapshot.values():
+            self.assertNotIn("files", entry)
+            self.assertNotIn("structural", entry)
+
+
+class GitTimeoutTests(unittest.TestCase):
+    def timeout(self, *args, **kwargs):
+        raise subprocess.TimeoutExpired(args[0], kwargs.get("timeout", 0))
+
+    def test_read_head_commit_is_unavailable_when_git_hangs(self) -> None:
+        with patch("kb_service.evidence.subprocess.run", side_effect=self.timeout) as run:
+            with TemporaryDirectory() as tmpdir:
+                self.assertIsNone(read_head_commit(Path(tmpdir)))
+        self.assertEqual(run.call_args.kwargs["timeout"], evidence.HEAD_READ_TIMEOUT_SECONDS)
+
+    def test_inspector_degrades_without_raising_when_git_hangs(self) -> None:
+        with patch("kb_service.evidence.subprocess.run", side_effect=self.timeout) as run:
+            with TemporaryDirectory() as tmpdir:
+                inspector = EvidenceInspector(Path(tmpdir))
+                self.assertIsNone(inspector.head_commit())
+                report = inspector.inspect(["src/a.py"])
+                self.assertIsNone(inspector.anchors_changed_since(report, "deadbeef"))
+                self.assertNotEqual(inspector._git("status").returncode, 0)
+        # The first hang marks git unavailable; no later call is attempted.
+        timeouts = [call.kwargs["timeout"] for call in run.call_args_list]
+        self.assertEqual(timeouts.count(evidence.GIT_TIMEOUT_SECONDS), 1)
+        self.assertTrue(set(timeouts) <= {evidence.GIT_TIMEOUT_SECONDS, evidence.HEAD_READ_TIMEOUT_SECONDS})
+
+    def test_one_timeout_stops_further_git_calls_for_that_inspector(self) -> None:
+        completed = subprocess.CompletedProcess([], 0, "", "")
+        with patch(
+            "kb_service.evidence.subprocess.run",
+            side_effect=[completed, subprocess.TimeoutExpired("git", 60), completed],
+        ) as run:
+            with TemporaryDirectory() as tmpdir:
+                inspector = EvidenceInspector(Path(tmpdir))  # ls-files, then status times out
+                self.assertEqual(run.call_count, 2)
+                self.assertNotEqual(inspector._git("log").returncode, 0)
+                self.assertNotEqual(inspector._git("diff").returncode, 0)
+        self.assertEqual(run.call_count, 2)
 
 
 if __name__ == "__main__":

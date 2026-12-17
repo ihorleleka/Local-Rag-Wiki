@@ -35,6 +35,9 @@ class EvidenceAnchor:
     exists: bool
     identity: str
     working_tree_state: str
+    # Repository-relative files backing the anchor; deliberately not part of snapshot().
+    files: tuple[str, ...] = ()
+    structural: bool = False
 
     def snapshot(self) -> dict[str, Any]:
         return {
@@ -113,6 +116,27 @@ def declared_evidence_report(items: list[str], max_anchors: int = 12) -> Evidenc
     return EvidenceReport(declared_count=len(items), anchors=(), max_anchors=max_anchors)
 
 
+HEAD_READ_TIMEOUT_SECONDS = 10
+GIT_TIMEOUT_SECONDS = 60
+
+
+def read_head_commit(repository_root: Path) -> str | None:
+    """HEAD's sha with one `git rev-parse`; None outside a git checkout, without git, or if git hangs."""
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(repository_root), "rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
+            check=False,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=HEAD_READ_TIMEOUT_SECONDS,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    sha = result.stdout.strip()
+    return sha if result.returncode == 0 and sha else None
+
+
 class EvidenceInspector:
     def __init__(
         self,
@@ -123,10 +147,16 @@ class EvidenceInspector:
         self.repository_root = repository_root.resolve()
         self.wiki_root = wiki_root.resolve() if wiki_root else None
         self.max_anchors = max_anchors
+        self._git_timed_out = False
         self._tracked = self._tracked_blobs()
         self._dirty = self._dirty_paths()
+        self._diff_cache: dict[str, dict[str, str] | None] = {}
+        self._head: tuple[str | None] | None = None
+        self._resolved: dict[str, str | None] = {}
 
     def _git(self, *args: str) -> subprocess.CompletedProcess[str]:
+        if self._git_timed_out:
+            return subprocess.CompletedProcess(["git", *args], 124, "", "git timed out earlier")
         try:
             result = subprocess.run(
                 ["git", "-C", str(self.repository_root), *args],
@@ -134,6 +164,7 @@ class EvidenceInspector:
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
+                timeout=GIT_TIMEOUT_SECONDS,
             )
             if result.returncode != 0 and self._is_line_ending_warning_only(result.stderr):
                 return subprocess.CompletedProcess(
@@ -145,6 +176,9 @@ class EvidenceInspector:
             return result
         except FileNotFoundError:
             return subprocess.CompletedProcess(["git", *args], 127, "", "git is unavailable")
+        except subprocess.TimeoutExpired:
+            self._git_timed_out = True  # one hang is enough: later calls fail fast
+            return subprocess.CompletedProcess(["git", *args], 124, "", "git timed out")
 
     @staticmethod
     def _is_line_ending_warning_only(stderr: str) -> bool:
@@ -326,6 +360,8 @@ class EvidenceInspector:
                         exists=exists,
                         identity=self._identity_for_files(files, structural=structural),
                         working_tree_state=self._working_tree_state(target, files),
+                        files=tuple(files),
+                        structural=structural,
                     )
                 )
 
@@ -350,3 +386,80 @@ class EvidenceInspector:
             changed_targets=tuple(sorted(set(changed))),
             max_anchors=self.max_anchors,
         )
+
+    def head_commit(self) -> str | None:
+        # Memoised: an inspector lives for one indexing pass, so HEAD is fixed.
+        if self._head is None:
+            self._head = (read_head_commit(self.repository_root),)
+        return self._head[0]
+
+    def resolve_commit(self, commit: str) -> str | None:
+        if commit not in self._resolved:
+            self._resolved[commit] = self._resolve_uncached(commit)
+        return self._resolved[commit]
+
+    def _resolve_uncached(self, commit: str) -> str | None:
+        commit = commit.strip()
+        if not commit or commit.startswith("-"):
+            return None
+        result = self._git("rev-parse", "--verify", "--quiet", f"{commit}^{{commit}}")
+        sha = result.stdout.strip()
+        return sha if result.returncode == 0 and sha else None
+
+    def changed_paths_since(self, commit: str) -> dict[str, str] | None:
+        """`{path: status letter}` between `commit` and HEAD; one git diff per resolved commit."""
+        resolved = self.resolve_commit(commit)
+        if resolved is None:
+            return None
+        if resolved not in self._diff_cache:
+            self._diff_cache[resolved] = self._diff_name_status(resolved)
+        return self._diff_cache[resolved]
+
+    def _diff_name_status(self, resolved: str) -> dict[str, str] | None:
+        if self.head_commit() is None:
+            return None
+        result = self._git("diff", "--name-status", "--no-renames", "-z", resolved, "HEAD")
+        if result.returncode != 0:
+            return None
+        fields = result.stdout.split("\0")
+        changed: dict[str, str] = {}
+        for index in range(0, len(fields) - 1, 2):
+            status, path = fields[index].strip(), fields[index + 1]
+            if status and path:
+                changed[path.replace("\\", "/")] = status[0]
+        return changed
+
+    def _wiki_prefix(self) -> str | None:
+        if self.wiki_root is None:
+            return None
+        try:
+            return self.wiki_root.relative_to(self.repository_root).as_posix().strip("/") + "/"
+        except ValueError:
+            return None
+
+    def anchors_changed_since(self, report: EvidenceReport, commit: str) -> tuple[str, ...] | None:
+        """Anchor targets changed between `commit` and HEAD (committed changes only).
+
+        Structural anchors (dir/glob) count only added or deleted files.
+        Anchors inside the wiki folder never count.
+        """
+        changes = self.changed_paths_since(commit)
+        if changes is None:
+            return None
+        wiki_prefix = self._wiki_prefix()
+        changed: set[str] = set()
+        for anchor in report.anchors:
+            if wiki_prefix and (anchor.target + "/").startswith(wiki_prefix):
+                continue
+            if anchor.structural:
+                if anchor.kind == "glob":
+                    matches = lambda path: fnmatch.fnmatch(path, anchor.target)
+                else:
+                    prefix = anchor.target.rstrip("/") + "/"
+                    matches = lambda path: path.startswith(prefix)
+                hit = any(status in {"A", "D"} and matches(path) for path, status in changes.items())
+            else:
+                hit = anchor.target in changes
+            if hit:
+                changed.add(anchor.target)
+        return tuple(sorted(changed))
