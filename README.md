@@ -20,7 +20,14 @@ From your repository root, with Docker running:
 npx -y @ihorleleka/wiki-kit install .
 ```
 
-This adds the `wiki` skill and a `wiki-manager` MCP entry (`.mcp.json`, plus `.vscode/mcp.json`).
+Already installed? Update to the latest version the same way; it pins the new version in every
+config and removes files older versions left behind:
+
+```bash
+npx -y @ihorleleka/wiki-kit@latest update .
+```
+
+The installer adds the `wiki` skill and a `wiki-manager` MCP entry (`.mcp.json`, plus `.vscode/mcp.json`).
 Every entry runs `npx -y @ihorleleka/wiki-kit@<version> mcp`, so no scripts are copied into your repo.
 The `wiki/` folder is created when the container first starts. Your existing instructions and MCP
 servers are kept, and wiki-only text left in `AGENTS.md`/`CLAUDE.md` by older versions is removed.
@@ -84,14 +91,6 @@ contract, decision, or rule changes, and to check note health with:
 
 ```bash
 npx -y @ihorleleka/wiki-kit schema-report .
-```
-
-## Update
-
-Re-run the installer; it pins the new version in every config and removes files older versions left behind:
-
-```bash
-npx -y @ihorleleka/wiki-kit@latest update .
 ```
 
 ## Troubleshooting
