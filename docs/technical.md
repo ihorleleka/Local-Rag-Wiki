@@ -462,7 +462,7 @@ docker run --rm --cpus 2 local-rag-wiki:dev python -m kb_service.evaluation --wi
 ```
 
 The `Verify` workflow runs `npm test`, `npm run verify:runner`, the Python unit suite
-(3.11 and 3.14) and the search quality gate, with an image built from the checkout, and
+(Python 3.14) and the search quality gate, with an image built from the checkout, and
 the tests without DSH also on Node 22, the oldest supported version. It runs on pushes to
 `main`, on pull requests and when started by hand; a newer run for the same branch or pull
 request cancels the older one. On `main` it also saves the image's build cache for the

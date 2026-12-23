@@ -7,7 +7,7 @@ name = "kb-service"
 dynamic = ["version"]
 description = "Repository-scoped MCP knowledge service"
 license = "MIT"
-requires-python = ">=3.11"
+requires-python = ">=3.14"
 dependencies = [
   "chromadb==1.5.9",
   "fastapi==0.168.1",

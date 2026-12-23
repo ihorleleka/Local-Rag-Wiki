@@ -142,7 +142,7 @@ docker run --rm \
 ## Tests
 
 The unit suite replaces the index dependencies (Chroma, the model) with fakes but uses the
-real MCP stack. From the repository root, with Python 3.11 or newer, install `fastapi`,
+real MCP stack. From the repository root, with Python 3.14 or newer, install `fastapi`,
 `fastmcp` and `python-frontmatter` at the versions in `pyproject.toml`, then run:
 
 ```bash

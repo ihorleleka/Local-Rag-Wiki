@@ -22,14 +22,9 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
-    strategy:
-      matrix:
-        python-version: ["3.11", "3.14"]
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/python-unit
-        with:
-          python-version: ${{ matrix.python-version }}
 
   test-and-release:
     needs: python-unit

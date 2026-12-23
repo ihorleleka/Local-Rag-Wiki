@@ -1,15 +1,11 @@
 name: Python unit suite
 description: Run the kb-service unit tests. The MCP stack is real; the index (Chroma, models) is faked.
-inputs:
-  python-version:
-    description: Python version to test with
-    required: true
 runs:
   using: composite
   steps:
     - uses: actions/setup-python@v7
       with:
-        python-version: ${{ inputs.python-version }}
+        python-version: "3.14" # as in kb-service/Dockerfile
     - name: Install the packages the suite needs, at the versions pyproject.toml pins
       shell: bash
       run: |

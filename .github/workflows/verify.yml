@@ -44,14 +44,9 @@ jobs:
   kb-service-unit:
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    strategy:
-      matrix:
-        python-version: ["3.11", "3.14"]
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/python-unit
-        with:
-          python-version: ${{ matrix.python-version }}
 
   wiki-kit-runner-integration:
     runs-on: ubuntu-latest
