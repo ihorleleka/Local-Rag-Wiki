@@ -1068,7 +1068,8 @@ function postMcpJson(
 
     const req = http.request(
       {
-        hostname: url.hostname,
+        // A URL keeps the brackets of an IPv6 address; the Linux resolver refuses them.
+        hostname: url.hostname.replace(/^\[|\]$/g, ""),
         port: url.port,
         path: url.pathname + url.search,
         method: "POST",
