@@ -1,15 +1,21 @@
 name: npm Publish
 
-# Publishes @ihorleleka/wiki-kit to npm when a release tag (X.Y.Z or vX.Y.Z) is
-# pushed. Agent configs launch `npx -y @ihorleleka/wiki-kit@<version> mcp`, so a
-# release is only usable once this job has finished: it runs beside the Docker
-# image release for the same tag.
+# The release workflow. A release tag (X.Y.Z or vX.Y.Z) first runs
+# docker-release.yml, which tests and pushes the image, and then publishes
+# @ihorleleka/wiki-kit to npm. The npm version pins the image tag, so npm must
+# not get a version whose image does not exist.
+#
+# If only the npm part failed, use "Re-run failed jobs". A manual start on a
+# release tag also works: it does not build an image, it requires the one that
+# is already on Docker Hub.
 #
 # Authentication is npm trusted publishing (OIDC): no token or secret is stored.
 # Setup (once): on npmjs.com open the package > Settings > Trusted Publisher,
 # choose GitHub Actions, and enter this repository and the workflow file name
 # npm-publish.yml (leave the environment empty). The package must already exist
-# on npm, so the very first version has to be published by hand.
+# on npm, so the very first version has to be published by hand. npm checks the
+# name of the calling workflow, so the publish job has to stay in this file and
+# this file must not be called from another workflow.
 
 on:
   push:
@@ -21,23 +27,20 @@ permissions:
   contents: read
 
 jobs:
-  # Nothing is published unless the Python suite passes.
-  python-unit:
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      contents: read
-    strategy:
-      matrix:
-        python-version: ["3.11", "3.14"]
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/python-unit
-        with:
-          python-version: ${{ matrix.python-version }}
+  # Runs the Python suite, builds and tests the image, and pushes it.
+  docker:
+    if: github.event_name == 'push'
+    uses: ./.github/workflows/docker-release.yml
+    secrets:
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
 
   publish:
-    needs: python-unit
+    needs: docker
+    # The image job is skipped only on a manual start.
+    if: >-
+      !cancelled() && (needs.docker.result == 'success' ||
+      (github.event_name == 'workflow_dispatch' && needs.docker.result == 'skipped'))
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -63,6 +66,10 @@ jobs:
           test "$(node -p "require('./package.json').version")" = "${VERSION}"
           grep -qE "^version: ${VERSION}\$" apm.yml
           grep -q "@ihorleleka/wiki-kit@${VERSION}\"" apm.yml
+      - name: Require the pinned image on Docker Hub
+        if: needs.docker.result == 'skipped'
+        shell: bash
+        run: docker manifest inspect "$(node -p "require('./runtime/wiki-manager-contract.js').DEFAULT_IMAGE")" >/dev/null
       - run: npm ci
       - run: npm test
       - name: Skip when this version is already on npm

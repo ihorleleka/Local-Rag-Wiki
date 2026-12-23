@@ -1,9 +1,15 @@
 name: Docker Release
 
+# Called by npm-publish.yml for a release tag, so that npm can wait for the
+# image. It has no trigger of its own: a second start would build and push the
+# same version twice.
 on:
-  push:
-    tags:
-      - "*"
+  workflow_call:
+    secrets:
+      DOCKERHUB_USERNAME:
+        required: true
+      DOCKERHUB_TOKEN:
+        required: true
 
 env:
   IMAGE_NAME: ihorleleka/project-rag-wiki
@@ -28,6 +34,7 @@ jobs:
   test-and-release:
     needs: python-unit
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       contents: read
 
@@ -95,6 +102,13 @@ jobs:
         run: |
           docker run --rm "${CANDIDATE_IMAGE}" python -m unittest discover -s /app/.knowledge-service/tests -p test_atomic_io.py -v
           test "$(docker run --rm -v "${{ github.workspace }}:/repository:ro" "${CANDIDATE_IMAGE}" git -C /repository rev-parse HEAD)" = "$(git rev-parse HEAD)"
+
+      # Real model and index, against the thresholds in retrieval-evaluation.json.
+      - name: Check search quality
+        run: |
+          docker run --rm "${CANDIDATE_IMAGE}" python -m kb_service.evaluation \
+            --wiki-root /app/.knowledge-service/tests/fixtures/retrieval-wiki \
+            --dataset /app/.knowledge-service/tests/retrieval-evaluation.json
 
       - name: Start release-candidate container
         run: |

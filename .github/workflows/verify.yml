@@ -1,7 +1,19 @@
 name: Verify
 
 on:
+  push:
+    branches:
+      - main
+  pull_request:
   workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer run for the same branch or pull request replaces the older one.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   wiki-kit-fast:
@@ -57,5 +69,12 @@ jobs:
         run: |
           image=$(node -p "require('./runtime/wiki-manager-contract.js').DEFAULT_IMAGE")
           docker build --build-arg "VERSION=${image##*:}" -t "$image" kb-service
+          echo "KB_TEST_IMAGE=$image" >> "$GITHUB_ENV"
+      # Real model and index, against the thresholds in retrieval-evaluation.json.
+      - name: Check search quality
+        run: |
+          docker run --rm "$KB_TEST_IMAGE" python -m kb_service.evaluation \
+            --wiki-root /app/.knowledge-service/tests/fixtures/retrieval-wiki \
+            --dataset /app/.knowledge-service/tests/retrieval-evaluation.json
       - name: Exercise Docker and MCP runner
         run: npm run verify:runner

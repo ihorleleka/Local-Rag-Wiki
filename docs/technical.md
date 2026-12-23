@@ -439,12 +439,34 @@ npm run verify:runner         # needs Docker; exercises container lifecycle
 
 The Python suites are described in [kb-service](../kb-service/README.md#tests).
 
-The `Verify` workflow runs all of these (Python 3.11 and 3.14) with an image built from
-the checkout, the tests without DSH also on Node 18, and is started by hand. Pushing an
-`X.Y.Z` or `vX.Y.Z` tag starts two release workflows that run side by side:
-[docker-release.yml](../.github/workflows/docker-release.yml) and
-[npm-publish.yml](../.github/workflows/npm-publish.yml). Each publishes only after the
-Python unit suite passes; the first also tests the built image, the second runs
-`npm test`. npm uses trusted publishing (no stored token; see the workflow header for the
-one-time setup). Client configs pin the npm version, and that version pins the image tag,
-so announce a release only when both are out.
+The search quality gate asks a real index, with the real model, the questions in
+`kb-service/tests/retrieval-evaluation.json` and fails when the results fall below the
+thresholds in that file. It takes about 20 seconds in a built image, which already
+contains the tests and the model:
+
+```bash
+docker build -t local-rag-wiki:dev kb-service
+docker run --rm --cpus 2 local-rag-wiki:dev python -m kb_service.evaluation --wiki-root /app/.knowledge-service/tests/fixtures/retrieval-wiki --dataset /app/.knowledge-service/tests/retrieval-evaluation.json
+```
+
+The `Verify` workflow runs `npm test`, `npm run verify:runner`, the Python unit suite
+(3.11 and 3.14) and the search quality gate, with an image built from the checkout, and
+the tests without DSH also on Node 18. It runs on pushes to `main`, on pull requests and
+when started by hand; a newer run for the same branch or pull request cancels the older
+one.
+
+Pushing an `X.Y.Z` or `vX.Y.Z` tag starts one release run,
+[npm-publish.yml](../.github/workflows/npm-publish.yml):
+
+1. It calls [docker-release.yml](../.github/workflows/docker-release.yml), which runs the
+   Python unit suite, builds the image, tests it (search quality gate included) and pushes
+   it to Docker Hub.
+2. Only after that push, it runs `npm test` and publishes to npm. Client configs pin the
+   npm version and that version pins the image tag, so npm never gets a version without
+   its image.
+
+If only the npm step failed, use "Re-run failed jobs", or start `npm Publish` by hand on
+the tag: a manual start builds no image and stops if the image is not on Docker Hub. npm
+uses trusted publishing (no stored token; see the workflow header for the one-time setup),
+which is tied to the file name `npm-publish.yml`. Announce a release only when the whole
+run has finished.

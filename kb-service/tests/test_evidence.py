@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import os
 import subprocess
 import sys
@@ -572,7 +573,6 @@ class DiffCacheTests(unittest.TestCase):
 
     @unittest.skipIf(os.name == "nt" or sys.platform == "darwin", "needs byte file names")
     def test_undecodable_file_names_do_not_break_a_folder_anchor(self) -> None:
-        git(self.root, "config", "core.quotepath", "false")
         (self.root / "src" / os.fsdecode(b"caf\xe9.py")).write_text("x\n", encoding="utf-8")
         before = EvidenceInspector(self.root).inspect(["dir: src"])
         git(self.root, "add", ".")
@@ -604,6 +604,151 @@ class OddInputTests(unittest.TestCase):
                 with self.subTest(commit=commit[:10]):
                     self.assertIsNone(inspector.resolve_commit(commit))
                     self.assertIsNone(inspector.anchors_changed_since(report, commit))
+
+
+class NonAsciiNameTests(unittest.TestCase):
+    """git quotes these names in its line output, whatever the repository's language."""
+
+    NOTE = "docs/довідник.md"
+    FOLDER_ANCHORS = ["dir: docs", "glob: docs/*.md"]
+
+    def setUp(self) -> None:
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        make_repository(self.root)
+        (self.root / "docs").mkdir()
+        self.write("docs/plain.md", "plain\n")
+        commit_all(self.root, "docs")
+
+    def write(self, name: str, text: str) -> None:
+        with open(self.root / name, "w", encoding="utf-8", newline="") as file:
+            file.write(text)
+
+    def inspect(self, *anchors: str, previous=None):
+        return EvidenceInspector(self.root).inspect(list(anchors), previous)
+
+    def test_a_committed_file_belongs_to_its_folder_and_pattern(self) -> None:
+        before = self.inspect(*self.FOLDER_ANCHORS)
+        for name in (self.NOTE, "docs/Übersicht.md"):
+            with self.subTest(name=name):
+                self.write(name, "text\n")
+                commit_all(self.root, "add")
+                added = self.inspect(*self.FOLDER_ANCHORS, previous=before.snapshot)
+                self.assertEqual([name in anchor.files for anchor in added.anchors], [True, True])
+                self.assertEqual(added.changed_targets, ("docs", "docs/*.md"))
+                (self.root / name).unlink()
+                commit_all(self.root, "remove")
+                removed = self.inspect(*self.FOLDER_ANCHORS, previous=added.snapshot)
+                self.assertEqual(removed.changed_targets, ("docs", "docs/*.md"))
+
+    def test_an_untracked_file_belongs_to_its_folder_and_pattern(self) -> None:
+        before = self.inspect(*self.FOLDER_ANCHORS)
+        self.write(self.NOTE, "text\n")
+        added = self.inspect(*self.FOLDER_ANCHORS, previous=before.snapshot)
+        self.assertEqual(added.changed_targets, ("docs", "docs/*.md"))
+        self.assertEqual({anchor.working_tree_state for anchor in added.anchors}, {"modified_or_untracked"})
+        commit_all(self.root, "add")
+        self.assertEqual(self.inspect(*self.FOLDER_ANCHORS, previous=added.snapshot).changed_targets, ())
+
+    def test_a_folder_can_have_such_a_name(self) -> None:
+        folder = "документи"
+        (self.root / folder).mkdir()
+        self.write(f"{folder}/a b.md", "text\n")
+        commit_all(self.root, "folder")
+        report = self.inspect(f"dir: {folder}")
+        self.assertEqual(report.anchors[0].files, (f"{folder}/a b.md",))
+
+    def test_an_uncommitted_edit_is_drift_and_its_commit_is_not(self) -> None:
+        self.write(self.NOTE, "one\n")
+        commit_all(self.root, "add")
+        before = self.inspect(self.NOTE)
+        self.assertEqual(before.anchors[0].working_tree_state, "clean")
+        self.write(self.NOTE, "two, longer\n")
+        edited = self.inspect(self.NOTE, previous=before.snapshot)
+        self.assertEqual(edited.changed_targets, (self.NOTE,))
+        self.assertEqual(edited.anchors[0].working_tree_state, "modified_or_untracked")
+        commit_all(self.root, "edit")
+        self.assertEqual(self.inspect(self.NOTE, previous=edited.snapshot).changed_targets, ())
+
+    def test_a_staged_rename_leaves_only_the_new_name(self) -> None:
+        self.write("docs/old name.md", "a text that git recognises\n")
+        commit_all(self.root, "add")
+        before = self.inspect("dir: docs")
+        git(self.root, "mv", "docs/old name.md", self.NOTE)
+        report = self.inspect("dir: docs", "docs/plain.md", previous=before.snapshot)
+        self.assertEqual(report.anchors[0].files, ("docs/plain.md", self.NOTE))
+        self.assertEqual(report.changed_targets, ("docs",))
+        self.assertEqual(EvidenceInspector(self.root)._dirty, {self.NOTE})
+
+    @unittest.skipIf(os.name == "nt", "Windows has no such file names")
+    def test_names_with_characters_git_always_quotes(self) -> None:
+        names = ["docs/a\\b.md", 'docs/a"b.md', "docs/a\tb.md", "docs/a\nb.md", "docs/a -> b.md"]
+        for name in names:
+            self.write(name, "text\n")
+        untracked = self.inspect("dir: docs")
+        commit_all(self.root, "odd names")
+        committed = self.inspect("dir: docs", previous=untracked.snapshot)
+        for report in (untracked, committed):
+            self.assertEqual(report.anchors[0].files, tuple(sorted([*names, "docs/plain.md"])))
+        self.assertEqual(committed.changed_targets, ())
+
+
+class UpgradeTests(unittest.TestCase):
+    """Snapshots recorded up to 0.9.0, which did not see names that git quotes."""
+
+    setUp = NonAsciiNameTests.setUp
+    write = NonAsciiNameTests.write
+    inspect = NonAsciiNameTests.inspect
+    NOTE = NonAsciiNameTests.NOTE
+
+    @staticmethod
+    def recorded(kind: str, target: str, entries: list[str]) -> dict[str, dict]:
+        identity = hashlib.sha256("\n".join(entries).encode("utf-8")).hexdigest()
+        return {
+            f"{kind}:{target}#": {
+                "kind": kind,
+                "target": target,
+                "locator": "",
+                "exists": True,
+                "identity": identity,
+                "identity_scheme": 2,
+            }
+        }
+
+    def test_files_that_were_not_seen_are_not_reported_as_added(self) -> None:
+        self.write(self.NOTE, "text\n")
+        commit_all(self.root, "add")
+        anchors = ["dir: docs", "glob: docs/*.md", "docs"]
+        recorded = {
+            **self.recorded("dir", "docs", ["docs/plain.md"]),
+            **self.recorded("glob", "docs/*.md", ["docs/plain.md"]),
+            **self.recorded("path", "docs", ["docs/plain.md"]),
+        }
+        upgraded = self.inspect(*anchors, previous=recorded)
+        self.assertEqual(upgraded.changed_targets, ())
+        (self.root / self.NOTE).unlink()
+        later = self.inspect(*anchors, previous=upgraded.snapshot)
+        self.assertEqual(later.changed_targets, ("docs", "docs/*.md"))
+
+    def test_a_cited_file_that_was_read_from_disk_is_not_reported(self) -> None:
+        # Committed with CRLF: git's blob id differs from the id of the normalized text.
+        git(self.root, "config", "core.autocrlf", "false")
+        self.write(self.NOTE, "text\r\n")
+        commit_all(self.root, "add")
+        blob = EvidenceInspector._git_blob_id(b"text\n")
+        upgraded = self.inspect(self.NOTE, previous=self.recorded("path", self.NOTE, [f"{self.NOTE}:{blob}"]))
+        self.assertEqual(upgraded.changed_targets, ())
+        self.write(self.NOTE, "changed\r\n")
+        self.assertEqual(self.inspect(self.NOTE, previous=upgraded.snapshot).changed_targets, (self.NOTE,))
+
+    def test_other_cited_files_still_compare_by_content(self) -> None:
+        blob = EvidenceInspector._git_blob_id(b"plain\n")
+        recorded = self.recorded("path", "docs/plain.md", [f"docs/plain.md:{blob}"])
+        same = self.inspect("docs/plain.md", previous=recorded)
+        self.assertEqual(same.snapshot, recorded)
+        self.write("docs/plain.md", "changed while upgrading\n")
+        self.assertEqual(self.inspect("docs/plain.md", previous=recorded).changed_targets, ("docs/plain.md",))
 
 
 class FilteredFileTests(unittest.TestCase):
@@ -649,6 +794,16 @@ class FilteredFileTests(unittest.TestCase):
                 report = self.inspect(previous=self.snapshot)
                 self.assertEqual(report.changed_targets, ())
                 self.assertEqual(report.anchors[0].working_tree_state, "clean")
+
+    def test_touching_a_filtered_file_with_a_non_ascii_name_is_not_drift(self) -> None:
+        name = "assets/\u043b\u043e\u0433\u043e.svg"
+        (self.root / name).write_text("one\n", encoding="utf-8")
+        commit_all(self.root, "logo")
+        snapshot = self.inspect(name).snapshot
+        os.utime(self.root / name, (1, 1))
+        report = self.inspect(name, snapshot)
+        self.assertEqual(report.changed_targets, ())
+        self.assertEqual(report.anchors[0].working_tree_state, "clean")
 
     def test_a_committed_change_is_drift_once(self) -> None:
         self.edit("two\n")

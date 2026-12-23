@@ -19,7 +19,11 @@ LINE_ENDING_WARNING_MARKERS = (
 )
 # Version of the anchor identity format. Snapshots recorded under another scheme
 # are compared by existence only, so an upgrade does not flag every anchor.
-IDENTITY_SCHEME = 2
+IDENTITY_SCHEME = 3
+# Scheme 2 did not see files whose names git quotes. Anchors that this cannot have
+# affected keep its number, so that an upgrade does not hide a change to them.
+_UNAFFECTED_IDENTITY_SCHEME = 2
+_QUOTED_BY_GIT = re.compile(r'[^ -~]|["\\]')
 KNOWN_FILE_SUFFIXES = {
     ".cs", ".csproj", ".config", ".css", ".html", ".js", ".json", ".jsonc",
     ".md", ".mjs", ".props", ".ps1", ".py", ".razor", ".sh", ".sln", ".slnx",
@@ -39,6 +43,17 @@ class EvidenceAnchor:
     # Repository-relative files backing the anchor; deliberately not part of snapshot().
     files: tuple[str, ...] = ()
     structural: bool = False
+
+    @property
+    def identity_scheme(self) -> int:
+        """Depends on the anchor alone, not on the files a folder holds today.
+
+        Otherwise the first such file added to a folder would change the scheme
+        and go unnoticed.
+        """
+        if self.structural or _QUOTED_BY_GIT.search(self.target):
+            return IDENTITY_SCHEME
+        return _UNAFFECTED_IDENTITY_SCHEME
 
     def snapshot(self) -> dict[str, Any]:
         return {
@@ -88,7 +103,7 @@ class EvidenceReport:
         return {
             f"{anchor.kind}:{anchor.target}#{anchor.locator}": {
                 **{key: value for key, value in anchor.snapshot().items() if key != "working_tree_state"},
-                "identity_scheme": IDENTITY_SCHEME,
+                "identity_scheme": anchor.identity_scheme,
             }
             for anchor in self.anchors
         }
@@ -246,14 +261,15 @@ class EvidenceInspector:
         return True
 
     def _tracked_blobs(self) -> dict[str, str]:
-        result = self._git("ls-files", "-s")
+        # Without -z git quotes names with non-ASCII or special characters.
+        result = self._git("ls-files", "-s", "-z")
         if result.returncode != 0:
             return {}
         tracked: dict[str, str] = {}
-        for line in result.stdout.splitlines():
-            match = re.match(r"\d+\s+([0-9a-f]+)\s+\d+\t(.+)$", line)
-            if match:
-                tracked[match.group(2).replace("\\", "/")] = match.group(1)
+        for entry in result.stdout.split("\0"):
+            details, separator, path = entry.partition("\t")
+            if separator:
+                tracked[path] = details.split()[1]  # mode, blob id, stage
         return tracked
 
     def _disable_filters(self) -> bool:
@@ -292,15 +308,18 @@ class EvidenceInspector:
             return set()
         # Looking inside a submodule would read that repository's config as well.
         result = self._git(
-            "status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=dirty"
+            "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignore-submodules=dirty"
         )
         if result.returncode != 0:
             return set()
         states: dict[str, str] = {}
-        for line in result.stdout.splitlines():
-            if len(line) >= 4:
-                value = line[3:].split(" -> ")[-1].strip('"').replace("\\", "/")
-                states[value] = line[:2]
+        entries = iter(result.stdout.split("\0"))
+        for entry in entries:
+            if len(entry) >= 4:
+                state = entry[:2]
+                states[entry[3:]] = state
+                if "R" in state or "C" in state:
+                    next(entries, None)  # the name it was renamed or copied from
         # git stores what the filter makes of a file (git-lfs: a small pointer), so
         # without running it every such file looks modified once its timestamp moves.
         # Those count by what is staged or committed, which needs no filter.
