@@ -99,6 +99,9 @@ the release:
   them and open a new session.
 - **No:** you are not asked about that version again in this copy of the repository.
 
+From the version after 0.9.0 on, `update .` refuses to move a repository to an older
+version. To go back on purpose, see [the details](./docs/technical.md#going-back-to-an-older-version).
+
 DeepSeek Harness updates repositories [by itself](#deepseek-harness). To turn all of
 this off, set [`KB_UPDATE_CHECK=0`](./docs/technical.md#updates) in the `env` of the
 repository's MCP entry or in your own environment. If you use DeepSeek Harness, update a

@@ -891,8 +891,8 @@ function probeMcpRunner(runnerPath, targetRoot) {
 
 function printUsage() {
   console.log(`Usage:
-  wiki-kit install [target] [--skip-root] [--skip-docker]
-  wiki-kit update [target] [--skip-root] [--skip-docker]
+  wiki-kit install [target] [--skip-root] [--skip-docker] [--allow-downgrade]
+  wiki-kit update [target] [--skip-root] [--skip-docker] [--allow-downgrade]
   wiki-kit update --unattended       (update KB_WORKSPACE_ROOT, never writing outside it)
   wiki-kit dismiss-update <target> <version>   (stop offering that version there)
   wiki-kit mcp                       (MCP server on stdio; what agent configs launch)
@@ -912,6 +912,8 @@ install and update add the wiki skill, register the wiki-manager MCP server in
 set MCP_TIMEOUT for Claude Code, and remove files older versions delivered.
 With APM, \`apm install ihorleleka/Local-Rag-Wiki\` delivers the skill and MCP
 entries for every supported client instead; update then runs APM to change them.
+Both stop if a client config names a newer version; --allow-downgrade goes back to
+this one anyway, except with APM.
 
 schema-report and search use the same wiki-manager service as the MCP tools, so
 they work when an agent session has no wiki_* tools. They wait for the index, and
@@ -958,6 +960,8 @@ function parseArgs(argv) {
       if (!args.shift()) throw new Error("--agents-dir requires a value");
     } else if (arg === "--unattended") {
       options.unattended = true;
+    } else if (arg === "--allow-downgrade") {
+      options.allowDowngrade = true;
     } else if (arg === "--live") {
       options.live = true;
     } else if (arg === "--skip-root") {
@@ -993,6 +997,10 @@ function parseArgs(argv) {
     }
   }
 
+  if (options.allowDowngrade && options.command !== "help") {
+    if (!["install", "update"].includes(options.command)) throw new Error("--allow-downgrade is only for install and update");
+    if (options.unattended) throw new Error("--allow-downgrade cannot be combined with --unattended");
+  }
   if (options.unattended && options.command !== "help") {
     if (options.command !== "update") throw new Error("--unattended is only for update");
     // npx is a .cmd file on Windows, where a path on its command line could be misread.
@@ -1294,6 +1302,7 @@ function runInstall(options) {
   }
   const apm = findApmInstall(targetRoot);
   if (apm) return updateThroughApm(targetRoot, apm, options);
+  if (!options.allowDowngrade) assertNoNewerEntry(targetRoot, options);
   const previousImage = readLegacyImage(targetRoot);
   const verb = options.command === "install" ? "Installed" : "Updated";
   const skills = `${verb} wiki skill in ${SKILL_COPIES.map(({ dir }) => dir).join(", ")}`;
@@ -1319,7 +1328,7 @@ function runInstall(options) {
     const attributes = planRetiredText(targetRoot, ".gitattributes", (text) => cutManagedBlocks(text, GITATTRIBUTES_BEGIN, GITATTRIBUTES_END));
     const { found, kept, bytes } = findLegacyPayload(targetRoot);
     changes.push(...planConfigEdits(targetRoot), ...retired);
-    if (options.unattended) assertOnlyOlderEntries(targetRoot);
+    if (options.unattended) assertOnlyPlainEntries(targetRoot);
     if (attributes) changes.push(attributes);
     changes.push(...found.map((name) => ({ name, file: path.join(targetRoot, name), from: bytes[name], remove: true, replaceReadOnly: true })));
     apply();
@@ -1340,14 +1349,23 @@ function runInstall(options) {
   provisionContainer(targetRoot, previousImage, { ...options, pulled });
 }
 
-// Update replaces whatever a wiki-manager entry holds. When nobody asked for it, a
-// newer version or somebody's own way to start the wiki has to stay.
-function assertOnlyOlderEntries(targetRoot) {
-  const { version: own } = readPackageMetadata();
+// An update offered days ago, or an old kit run by hand, must not undo a later update.
+// A config that cannot be read is not judged here: where it matters, planning stops on it.
+function assertNoNewerEntry(targetRoot, { unattended }) {
+  const { name, version: own } = readPackageMetadata();
+  const goBack = unattended ? "" : `. To go back to ${own} on purpose, add --allow-downgrade`;
+  for (const file of MCP_CONFIG_FILES) {
+    const { version } = validateMcpConfig(targetRoot, file);
+    if (compareVersions(version, own) !== 1) continue;
+    throw new Error(`${file} names wiki-kit ${version}, which is newer than this one (${own}); nothing was changed. If the repository was updated in the meantime, only a new agent session is needed. To bring every file to ${version}, run \`npx -y ${name}@${version} update .\`${goBack}`);
+  }
+}
+
+// Update replaces whatever a wiki-manager entry holds. When nobody asked for it,
+// somebody's own way to start the wiki has to stay.
+function assertOnlyPlainEntries(targetRoot) {
   for (const { file, version } of configuredVersions(targetRoot, MCP_CONFIG_FILES)) {
-    const reason = !version ? "names no exact version of wiki-kit"
-      : compareVersions(version, own) === 1 ? `names wiki-kit ${version}, which is newer than this one (${own})` : null;
-    if (reason) throw new Error(`the wiki-manager entry in ${file} ${reason}, and --unattended does not replace it; nothing was changed`);
+    if (!version) throw new Error(`the wiki-manager entry in ${file} names no exact version of wiki-kit, and --unattended does not replace it; nothing was changed`);
   }
 }
 
@@ -1392,6 +1410,13 @@ async function updateThroughApm(targetRoot, { pinned, via, bundleFile }, options
   }
   if (options.skipRoot) {
     throw new Error("APM installed the wiki here (see apm.lock.yaml) and updates the skill and the MCP entries together; nothing was changed. Run this again without --skip-root");
+  }
+
+  if (options.allowDowngrade) {
+    const place = via ? `update the APM package ${via}, which decides the version, to one that uses the older version`
+      : bundleFile ? `set the older version in ${bundleFile}, then run \`agent-bundler apply\` in that folder`
+        : "set the older version in apm.yml, then run `apm install`";
+    throw new Error(`APM installed the wiki here (see apm.lock.yaml), so --allow-downgrade has no effect; nothing was changed. To go back, ${place}`);
   }
 
   const isBehind = (entry) => compareVersions(entry.version, version) === -1;

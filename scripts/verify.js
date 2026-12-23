@@ -1643,6 +1643,72 @@ function verifyDismissUpdate() {
   expectFailure(process.execPath, [CLI, "dismiss-update", ".", "0.9.0"], "could not save", { cwd: root, env: { ...process.env, KB_STATE_DIR: path.join(root, "not-a-folder") } });
 }
 
+// A "yes" to an old offer, or an old kit run by hand, must not undo a later update.
+function verifyNoDowngrade() {
+  const root = path.join(ARTIFACTS_ROOT, "verify-downgrade");
+  const spec = `${PACKAGE_METADATA.name}@99.0.0`;
+  const json = (key, command) => JSON.stringify({ [key]: { "wiki-manager": command } });
+  const launch = { command: "npx", args: ["-y", spec, "mcp"] };
+  const newer = {
+    ".mcp.json": json("mcpServers", launch),
+    ".vscode/mcp.json": json("servers", launch),
+    "opencode.json": json("mcp", { type: "local", command: ["npx", "-y", spec, "mcp"] }),
+    ".codex/config.toml": `[mcp_servers.wiki-manager]\ncommand = "npx"\nargs = ["-y", "${spec}", "mcp"]\n`,
+  };
+  const prepare = (files) => {
+    prepareScratch(root);
+    // An older entry next to the newer one, and a file that an update would clean up.
+    writeFiles(root, { ".mcp.json": json("mcpServers", { command: "npx", args: ["-y", OLD_SPEC, "mcp"] }), "AGENTS.md": LEGACY_AGENTS_BLOCK, ...files });
+  };
+  for (const [file, text] of Object.entries(newer)) {
+    prepare({ [file]: text });
+    const before = snapshotTree(root);
+    for (const args of [["update", root], ["install", root], ["update", root, "--skip-root"]]) {
+      for (const said of [`${file} names wiki-kit 99.0.0, which is newer`, "nothing was changed", "--allow-downgrade"]) {
+        expectFailure(process.execPath, [CLI, ...args], said);
+      }
+      assert(snapshotTree(root) === before, `${args[0]} changed something despite a newer ${file}`);
+    }
+  }
+
+  prepare(newer);
+  wiki(["update", root, "--allow-downgrade"]);
+  assertEntries(root);
+  assertSkills(root);
+
+  // --skip-root never reads the client configs for writing, so a broken one does not stop it.
+  prepare({ ".vscode/mcp.json": "{ broken" });
+  wiki(["update", root, "--skip-root"]);
+  assertSkills(root);
+
+  for (const args of [["status", root], ["restart", root]]) {
+    expectFailure(process.execPath, [CLI, ...args, "--allow-downgrade"], "--allow-downgrade is only for install and update");
+  }
+  prepare(newer);
+  const before = snapshotTree(root);
+  const options = { env: { ...process.env, KB_WORKSPACE_ROOT: root } };
+  expectFailure(process.execPath, [CLI, "update", "--unattended", "--allow-downgrade"], "--allow-downgrade cannot be combined with --unattended", options);
+  expectFailure(process.execPath, [CLI, "update", "--unattended", "--skip-root"], "99.0.0, which is newer", options);
+  assert(snapshotTree(root) === before, "a refused unattended update changed something");
+  const { stderr } = spawnSync(process.execPath, [CLI, "update", "--unattended"], { ...options, encoding: "utf8", windowsHide: true, timeout: 30000 });
+  assert(stderr.includes("99.0.0") && !stderr.includes("--allow-downgrade"), `an unattended refusal names an option that it rejects: ${stderr}`);
+
+  // The running container and its image stay too.
+  const fake = fakeDocker("downgrade", { WIKI_KIT_SKIP_DOCKER: "", KB_IMAGE: "fake/image:1" });
+  try {
+    writeFiles(fake.root, { ".mcp.json": newer[".mcp.json"] });
+    assert(fake.cli(["start", fake.root]).status === 0 && fake.containers().length === 1, "the container did not start");
+    const log = path.join(ARTIFACTS_ROOT, "verify-service-downgrade-state", "calls.log");
+    const calls = fs.readFileSync(log, "utf8");
+    assert(calls.includes("run"), "the stand-in for Docker logged no calls");
+    const refused = fake.cli(["update", fake.root]);
+    assert(refused.status === 1 && refused.stderr.includes("99.0.0"), `a downgrade was not refused: ${refused.stderr}`);
+    assert(fs.readFileSync(log, "utf8") === calls, "a refused downgrade used Docker");
+  } finally {
+    fake.dispose();
+  }
+}
+
 function verifyUnattendedUpdate() {
   // The path comes from the environment, so a shell never reads it.
   const root = path.join(ARTIFACTS_ROOT, "verify-unattended", "a & b %PATH%");
@@ -1688,8 +1754,8 @@ function verifyUnattendedUpdate() {
   });
   wiki(["update", "--unattended"], at(mixed));
   assertEntries(mixed);
-  // By hand, update still replaces what it finds.
-  prepareMixed({ ".vscode/mcp.json": servers("servers", npxEntry("99.0.0")) });
+  // By hand, update still replaces an entry that names no plain version.
+  prepareMixed({ ".vscode/mcp.json": servers("servers", npxEntry("latest")) });
   wiki(["update", mixed]);
   assertEntries(mixed);
 
@@ -2228,6 +2294,9 @@ function verifyApmUpdate() {
 
     const stops = [
       [{ files: { ...free, ".mcp.json": claudeConfig("99.0.0") } }, [".mcp.json", "99.0.0"]],
+      [{ files: { ...free, ".mcp.json": claudeConfig("99.0.0") }, args: ["update", ".", "--allow-downgrade"] }, ["--allow-downgrade has no effect", "apm.yml"]],
+      [{ files: { ...pinned, "apm.lock.yaml": lockOf(["  depth: 2", "  resolved_by: acme/agent-setup"]) }, args: ["update", ".", "--allow-downgrade"] }, ["--allow-downgrade has no effect", "acme/agent-setup"]],
+      [{ files: { ...pinned, ".agentbundle.yaml": bundleOf(`${APM_PACKAGE}#0.0.1`) }, args: ["update", ".", "--allow-downgrade"] }, ["--allow-downgrade has no effect", path.join(fake.root, ".agentbundle.yaml"), "agent-bundler apply"]],
       [{ files: { ...pinned, "apm.yml": manifestOf(`- ${APM_PACKAGE}#99.0.0`) } }, ["apm.yml", "99.0.0"]],
       [{ files: { ...free, "apm.lock.yaml": lockWith("99.0.0") } }, ["apm.lock.yaml", "99.0.0"]],
       [{ files: { ...current, "apm.yml": manifestOf(`- ${APM_PACKAGE}#99.0.0`) } }, ["apm.yml", "99.0.0"]],
@@ -2303,6 +2372,7 @@ async function main() {
     ["a changed bind address is explained and applied by restart", verifyChangedBindAddress],
     ["docker comes from PATH, never from the repository", verifyDockerFromPath],
     ["a dismissed update is not offered again", verifyDismissUpdate],
+    ["an update never lowers the version unasked", verifyNoDowngrade],
     ["an unattended update never writes outside the repository", verifyUnattendedUpdate],
     ["search and schema-report carry no update notice", verifyNoNoticeInCli],
     ["an unattended update follows links to files", verifyUnattendedFileLinks],

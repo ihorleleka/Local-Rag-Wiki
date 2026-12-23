@@ -74,6 +74,18 @@ repository root:
 `KB_IMAGE` or `KB_ATTACH_ONLY=1` is set. Versions up to 0.8.0 have no check; see the
 [README](../README.md#updates).
 
+### Going back to an older version
+
+`update .` and `install .` stop without changes when a client config names a plain `X.Y.Z`
+version newer than the kit that runs, so a late yes to an old offer cannot undo a later
+update. To go back on purpose:
+
+- to a version after 0.9.0: `npx -y @ihorleleka/wiki-kit@<version> update . --allow-downgrade`;
+- to 0.9.0 or older: the same command without the option. Those versions do not know it, and
+  lower a repository without asking;
+- with APM: set the older version where it is decided, in `apm.yml` (then `apm install`), in
+  the `.agentbundle.yaml` (then `agent-bundler apply`) or in the package that brings the wiki in.
+
 ### Repositories installed through APM
 
 APM keeps hashes of the files it wrote, so only APM may change them. If `apm.lock.yaml`
