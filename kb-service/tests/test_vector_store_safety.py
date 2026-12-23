@@ -68,6 +68,34 @@ class VectorStoreSafetyTests(unittest.TestCase):
                 self.assertEqual(len(list(root.glob(f"{name}.corrupt-*"))), 1, name)
             self.assertTrue(list(root.glob("chroma.corrupt-*")))
 
+    def test_slow_or_unstartable_probe_is_not_corruption(self):
+        for error in (subprocess.TimeoutExpired("probe", 30), OSError("cannot start")):
+            with self.subTest(error=error), TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                (root / "chroma").mkdir()
+                (root / "index.db").write_bytes(b"store")
+                with patch("kb_service.vector_store_safety.subprocess.run", side_effect=error):
+                    with self.assertLogs("kb_service.vector_store_safety", "WARNING"):
+                        ensure_vector_store_is_safe(self.settings(root))
+                self.assertEqual(sorted(p.name for p in root.iterdir()), ["chroma", "index.db"])
+
+    def test_only_the_newest_quarantine_copy_is_kept(self):
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            old = root / "chroma.corrupt-20200101T000000Z"
+            old.mkdir()
+            (old / "data").write_bytes(b"old")
+            (root / "index.db-wal.corrupt-20200101T000000Z").write_bytes(b"old")
+            (root / "notes.corrupt-by-hand").write_bytes(b"not ours")
+            (root / "chroma").mkdir()
+            (root / "index.db").write_bytes(b"store")
+            with patch("kb_service.vector_store_safety.subprocess.run") as run:
+                run.return_value = subprocess.CompletedProcess([], 1, "", "corrupt")
+                ensure_vector_store_is_safe(self.settings(root))
+            names = sorted(p.name.split(".corrupt-")[0] for p in root.iterdir())
+            self.assertEqual(names, ["chroma", "index.db", "notes"])
+            self.assertFalse(old.exists())
+
     def test_missing_store_does_not_launch_probe(self):
         with TemporaryDirectory() as temporary:
             with patch("kb_service.vector_store_safety.subprocess.run") as run:

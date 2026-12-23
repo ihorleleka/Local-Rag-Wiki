@@ -138,6 +138,30 @@ class IndexStore:
             "revision": meta.get("revision", _revision_of({})),
         }
 
+    def note_records(self, paths: set[str]) -> dict[str, Any]:
+        """The manifest records of the named notes, without reading the others."""
+        rows = self._conn().execute(
+            "SELECT path, record FROM notes WHERE path IN (SELECT value FROM json_each(?))",
+            (json.dumps(sorted(paths)),),
+        )
+        return {path: json.loads(record) for path, record in rows}
+
+    def mark_unfinished(self, paths: set[str]) -> None:
+        """Remember notes whose vectors are about to change.
+
+        ``write_manifest`` clears the mark in the transaction that records the new
+        vectors. A mark that is still there means the pass was interrupted, and
+        the manifest cannot vouch for the vectors of these notes.
+        """
+        self._conn().execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES ('unfinished', ?)",
+            (json.dumps(sorted(paths)),),
+        )
+
+    def unfinished_paths(self) -> set[str]:
+        row = self._conn().execute("SELECT value FROM meta WHERE key='unfinished'").fetchone()
+        return set(json.loads(row[0])) if row else set()
+
     def note_paths(self) -> list[str]:
         return [row[0] for row in self._conn().execute("SELECT path FROM notes")]
 
@@ -151,8 +175,11 @@ class IndexStore:
         self,
         manifest: dict[str, Any],
         lexical_updates: dict[str, list[tuple[str, str, str]]] | None = None,
+        still_unfinished: set[str] | None = None,
     ) -> None:
         """Replace the manifest (and optionally keyword rows) in one transaction.
+
+        Marks of ``mark_unfinished`` are cleared, except for ``still_unfinished``.
 
         Sets ``manifest["updated_utc"]`` as a side effect.
         """
@@ -183,6 +210,9 @@ class IndexStore:
                 conn.execute(
                     "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", (key, value)
                 )
+            conn.execute("DELETE FROM meta WHERE key = 'unfinished'")
+            if still_unfinished:
+                self.mark_unfinished(still_unfinished)
             for source_file, rows in (lexical_updates or {}).items():
                 conn.execute("DELETE FROM lexical WHERE source_file = ?", (source_file,))
                 conn.executemany(

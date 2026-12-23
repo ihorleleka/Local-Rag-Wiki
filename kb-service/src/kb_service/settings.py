@@ -1,6 +1,30 @@
+import logging
+import math
 import os
 from dataclasses import dataclass
 from pathlib import Path
+
+LOGGER = logging.getLogger(__name__)
+EMBEDDING_MODEL = "all-MiniLM-L6-v2"  # the only model the service ships
+
+
+def _integer(name: str, default: int) -> int:
+    value = os.getenv(name, str(default))
+    try:
+        return int(value)
+    except ValueError:
+        raise ValueError(f"{name} must be an integer, got {value!r}") from None
+
+
+def _number(name: str, default: float) -> float:
+    value = os.getenv(name, str(default))
+    try:
+        number = float(value)
+    except ValueError:
+        number = math.nan
+    if not math.isfinite(number):
+        raise ValueError(f"{name} must be a finite number, got {value!r}")
+    return number
 
 
 @dataclass(frozen=True)
@@ -23,7 +47,6 @@ class Settings:
     note_max_lines: int
     evidence_max_anchors: int
     watch_interval_seconds: int
-    startup_reindex_timeout_seconds: int
     capture_dir: str
     hybrid_search: bool
     lexical_candidates: int
@@ -51,42 +74,47 @@ class Settings:
         if not mcp_path.endswith("/"):
             mcp_path = f"{mcp_path}/"
 
+        requested_model = os.getenv("KB_EMBEDDING_MODEL", EMBEDDING_MODEL)
+        if requested_model != EMBEDDING_MODEL:
+            LOGGER.warning(
+                "KB_EMBEDDING_MODEL=%s is not supported; using %s", requested_model, EMBEDDING_MODEL
+            )
+
         return Settings(
             wiki_root=wiki_root,
             repository_root=repository_root,
             kb_root=kb_root,
             host=os.getenv("KB_HOST", "0.0.0.0"),
-            port=int(os.getenv("KB_PORT", "7331")),
+            port=_integer("KB_PORT", 7331),
             mcp_path=mcp_path,
             health_path=os.getenv("KB_HEALTH_PATH", "/health"),
-            embedding_model=os.getenv("KB_EMBEDDING_MODEL", "all-MiniLM-L6-v2"),
-            chunk_tokens=max(32, int(os.getenv("KB_CHUNK_TOKENS", "220"))),
-            top_k=int(os.getenv("KB_TOP_K", "8")),
-            max_top_k=max(1, int(os.getenv("KB_MAX_TOP_K", "20"))),
-            embedding_batch_size=max(1, int(os.getenv("KB_EMBEDDING_BATCH_SIZE", "64"))),
-            min_relevance=max(0.0, min(1.0, float(os.getenv("KB_MIN_RELEVANCE", "0.35")))),
-            merge_adjacent_window=max(0, int(os.getenv("KB_MERGE_ADJACENT_WINDOW", "1"))),
-            staleness_days=max(1, int(os.getenv("KB_STALENESS_DAYS", "90"))),
-            note_max_lines=max(1, int(os.getenv("KB_NOTE_MAX_LINES", "200"))),
-            evidence_max_anchors=max(1, int(os.getenv("KB_EVIDENCE_MAX_ANCHORS", "12"))),
-            watch_interval_seconds=int(os.getenv("KB_WATCH_INTERVAL_SECONDS", "15")),
-            startup_reindex_timeout_seconds=max(1, int(os.getenv("KB_STARTUP_REINDEX_TIMEOUT_SECONDS", "3"))),
+            embedding_model=EMBEDDING_MODEL,
+            chunk_tokens=max(32, _integer("KB_CHUNK_TOKENS", 220)),
+            top_k=max(1, _integer("KB_TOP_K", 8)),
+            max_top_k=max(1, _integer("KB_MAX_TOP_K", 20)),
+            embedding_batch_size=max(1, _integer("KB_EMBEDDING_BATCH_SIZE", 64)),
+            min_relevance=max(0.0, min(1.0, _number("KB_MIN_RELEVANCE", 0.35))),
+            merge_adjacent_window=max(0, _integer("KB_MERGE_ADJACENT_WINDOW", 1)),
+            staleness_days=max(1, _integer("KB_STALENESS_DAYS", 90)),
+            note_max_lines=max(1, _integer("KB_NOTE_MAX_LINES", 200)),
+            evidence_max_anchors=max(1, _integer("KB_EVIDENCE_MAX_ANCHORS", 12)),
+            watch_interval_seconds=_integer("KB_WATCH_INTERVAL_SECONDS", 15),
             capture_dir=(os.getenv("KB_CAPTURE_DIR", "investigations").strip("/") or "investigations"),
             hybrid_search=os.getenv("KB_HYBRID_SEARCH", "1").strip().lower() not in {"0", "false", "no", "off"},
-            lexical_candidates=max(1, int(os.getenv("KB_LEXICAL_CANDIDATES", "50"))),
-            rrf_k=max(1, int(os.getenv("KB_RRF_K", "60"))),
-            dense_weight=max(0.0, float(os.getenv("KB_DENSE_WEIGHT", "1.0"))),
-            lexical_weight=max(0.0, float(os.getenv("KB_LEXICAL_WEIGHT", "1.0"))),
-            lexical_min_score=max(0.0, min(1.0, float(os.getenv("KB_LEXICAL_MIN_SCORE", "0.35")))),
-            evidence_changed_penalty=max(0.0, min(1.0, float(os.getenv("KB_EVIDENCE_CHANGED_PENALTY", "0.05")))),
+            lexical_candidates=max(1, _integer("KB_LEXICAL_CANDIDATES", 50)),
+            rrf_k=max(1, _integer("KB_RRF_K", 60)),
+            dense_weight=max(0.0, _number("KB_DENSE_WEIGHT", 1.0)),
+            lexical_weight=max(0.0, _number("KB_LEXICAL_WEIGHT", 1.0)),
+            lexical_min_score=max(0.0, min(1.0, _number("KB_LEXICAL_MIN_SCORE", 0.35))),
+            evidence_changed_penalty=max(0.0, min(1.0, _number("KB_EVIDENCE_CHANGED_PENALTY", 0.05))),
             reranker_enabled=os.getenv("KB_RERANKER", "0").strip().lower() in {"1", "true", "yes", "on"},
             reranker_model_path=os.getenv("KB_RERANKER_MODEL_PATH", "").strip(),
-            reranker_top_n=max(1, int(os.getenv("KB_RERANKER_TOP_N", "20"))),
+            reranker_top_n=max(1, _integer("KB_RERANKER_TOP_N", 20)),
             staleness_kinds=frozenset(
                 kind.strip().lower()
                 for kind in os.getenv("KB_STALENESS_KINDS", "rule,decision").split(",")
                 if kind.strip()
             ),
-            pending_max_days=max(1, int(os.getenv("KB_PENDING_MAX_DAYS", "7"))),
-            resource_page_size=max(50, int(os.getenv("KB_RESOURCE_PAGE_SIZE", "200"))),
+            pending_max_days=max(1, _integer("KB_PENDING_MAX_DAYS", 7)),
+            resource_page_size=max(50, _integer("KB_RESOURCE_PAGE_SIZE", 200)),
         )

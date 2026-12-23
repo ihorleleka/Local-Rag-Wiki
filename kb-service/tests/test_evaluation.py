@@ -64,7 +64,10 @@ class EvaluationTests(unittest.TestCase):
         dataset, cases = self.module.load_dataset(dataset_path)
 
         self.assertEqual(dataset["name"], "project-rag-wiki-synthetic-retrieval-v1")
-        self.assertEqual(len(cases), 9)
+        self.assertEqual(len(cases), 39)
+        # The gate needs enough of each kind to notice when one of them breaks.
+        for prefix, least in (("name-", 12), ("short-", 6), ("absent-", 12)):
+            self.assertGreaterEqual(sum(case.case_id.startswith(prefix) for case in cases), least, prefix)
         for case in cases:
             if case.expected_owner:
                 self.assertTrue(

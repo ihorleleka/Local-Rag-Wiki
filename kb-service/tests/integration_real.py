@@ -40,6 +40,9 @@ class DeterministicProvider:
     def token_count(self, text: str) -> int:
         return len(self._tokens(text)) + 2
 
+    def is_ordinary_word(self, word: str) -> bool:
+        return True
+
     def truncate_to_tokens(self, text: str, max_tokens: int) -> str:
         return " ".join(text.split()[:max_tokens])
 
@@ -102,11 +105,81 @@ class RealChromaIntegrationTests(unittest.TestCase):
             staleness_days=90,
             evidence_max_anchors=12,
             watch_interval_seconds=0,
-            startup_reindex_timeout_seconds=10,
             health_path="/health",
             mcp_path="/mcp/",
             resource_page_size=200,
         )
+
+    def test_interrupted_pass_and_metadata_only_update(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="kb-real-repair-") as temp:
+            root = Path(temp)
+            wiki = root / "wiki"
+            wiki.mkdir()
+            (root / "code.py").write_text("one\n", encoding="utf-8")
+
+            def alpha(terms: str) -> str:
+                return note("alpha", "Alpha owner", terms).replace(
+                    "- generated: deterministic integration fixture", "- code.py"
+                )
+
+            def rows(index) -> dict[str, tuple]:
+                got = index.collection.get(include=["documents", "metadatas", "embeddings"])
+                return {
+                    record_id: (document, metadata, tuple(vector))
+                    for record_id, document, metadata, vector in zip(
+                        got["ids"], got["documents"], got["metadatas"], got["embeddings"]
+                    )
+                }
+
+            (wiki / "alpha.md").write_text(alpha("obsolete words " * 60), encoding="utf-8")
+            (wiki / "zeta.md").write_text(note("zeta", "Zeta owner", "zeta"), encoding="utf-8")
+            settings = self.settings(root, wiki)
+            settings.embedding_batch_size = 2
+            with (
+                patch("kb_service.indexer.OnnxMiniLmProvider", DeterministicProvider),
+                managed_index(settings) as index,
+            ):
+                embed = index.provider.embed
+                calls = []
+
+                def failing(texts):
+                    calls.append(texts)
+                    if len(calls) == 3:
+                        raise RuntimeError("embedding failed")
+                    return embed(texts)
+
+                with patch.object(index.provider, "embed", failing), self.assertRaises(RuntimeError):
+                    index.reindex()
+                self.assertTrue(rows(index))
+                (wiki / "alpha.md").write_text(alpha("alpha quartz"), encoding="utf-8")
+                index.reindex()
+                before = rows(index)
+                self.assertFalse([row for row in before.values() if "obsolete" in row[0]])
+                named = {i for r in index.store.note_records({"alpha.md", "zeta.md"}).values() for i in r["chunk_ids"]}
+                self.assertEqual(set(before), named)
+
+                # Evidence moves, the note does not: only the packet's metadata changes.
+                (root / "code.py").write_text("two\n", encoding="utf-8")
+                with patch.object(index.provider, "embed", side_effect=AssertionError("embedded")):
+                    self.assertEqual(index.reindex()["changed"], 1)
+                after = rows(index)
+                self.assertEqual({i for i in after if after[i] != before[i]}, {"alpha.md::packet::0"})
+                old, new = before["alpha.md::packet::0"], after["alpha.md::packet::0"]
+                self.assertEqual((new[0], new[2], set(new[1])), (old[0], old[2], set(old[1])))
+                packet = index.search("alpha quartz", top_k=1)[0].canonical_packet
+                self.assertEqual(packet["evidence_state"], "changed_since_verification")
+
+    def test_bundled_model_vectors_do_not_depend_on_padding(self) -> None:
+        from chromadb.utils import embedding_functions
+
+        from kb_service.embeddings import OnnxMiniLmProvider
+
+        texts = ["short", "", *(" ".join(f"word{i}" for i in range(count)) for count in range(1, 200, 5)), "w " * 900]
+        expected = [[float(value) for value in vector] for vector in embedding_functions.ONNXMiniLM_L6_V2()(texts)]
+        provider = OnnxMiniLmProvider()
+        self.assertEqual(provider.embed(texts), expected)
+        for word, known in (("connection", True), ("setup", True), ("nginx", False), ("lokalise", False)):
+            self.assertIs(provider.is_ordinary_word(word), known, word)
 
     def test_index_search_mutation_filtering_and_conflicts(self) -> None:
         with tempfile.TemporaryDirectory(prefix="kb-real-integration-") as temp:

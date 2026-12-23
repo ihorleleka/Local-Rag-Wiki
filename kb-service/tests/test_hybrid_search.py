@@ -32,9 +32,12 @@ class StatefulCollection:
                 "metadata": metadatas[position],
             }
 
-    def delete(self, ids=None, **kwargs):
+    def delete(self, ids=None, where=None):
         for doc_id in ids or []:
             self.records.pop(doc_id, None)
+        if where:
+            for doc_id in [i for i, r in self.records.items() if self._matches(r["metadata"], where)]:
+                del self.records[doc_id]
 
     def get(self, ids=None, include=None):
         selected = list(self.records) if ids is None else list(ids)
@@ -115,6 +118,9 @@ class DummyProvider:
 
     def token_count(self, text):
         return len(text.split()) + 2
+
+    def is_ordinary_word(self, word):
+        return word not in {"kubectl", "zfs", "rollback"}
 
     def truncate_to_tokens(self, text, max_tokens):
         return " ".join(text.split()[:max_tokens])
@@ -286,6 +292,60 @@ class HybridSearchTests(unittest.TestCase):
             index.collection.dense_ids = []
             results = index.search("sessions")
             self.assertEqual(results, [])
+
+    def test_one_shared_word_does_not_score_a_dense_candidate(self) -> None:
+        with TemporaryDirectory() as tmp:
+            index = self._build_index(Path(tmp))
+            index.collection.dense_distance = 0.8  # a weak dense hit, below the gate
+            self.assertEqual(index.search("kubernetes sessions deployment"), [])
+            # Two shared words, or the whole of a one-word query, still count.
+            for query in ("rotating sessions", "sessions"):
+                self.assertEqual({r.source_file for r in index.search(query)}, {"auth.md"}, query)
+
+    def test_a_name_beside_words_the_note_lacks_finds_the_note(self) -> None:
+        with TemporaryDirectory() as tmp:
+            index = self._build_index(Path(tmp))
+            (index.settings.wiki_root / "ops.md").write_text(
+                "# Ops\n\nLogs go to Loki. Pods restart with kubectl after a rollback. A database migration takes a lock.\n",
+                encoding="utf-8",
+            )
+            index.reindex()
+            index.collection.dense_ids = ["ops.md::chunk::0"]
+            index.collection.dense_distance = 0.8  # a weak dense hit, below the gate
+            for query in ("how do I configure Loki", "loki troubleshooting", "kubectl upgrade", "databse migratoin lock"):
+                self.assertEqual({r.source_file for r in index.search(query)}, {"ops.md"}, query)
+            for query in ("Terraform lock", "zfs upgrade", "restart Jenkins", "Logs of a sailor", "Jenkins rollback"):
+                self.assertEqual(index.search(query), [], query)
+
+    def test_chunk_results_carry_the_packet_of_their_note(self) -> None:
+        with TemporaryDirectory() as tmp:
+            for window in (0, 1):
+                index = self._build_index(Path(tmp), merge_adjacent_window=window)
+                (index.settings.wiki_root / "plain.md").write_text("Loose E11000 duplicate prose.\n", encoding="utf-8")
+                index.reindex()
+                index.collection.dense_ids = ["mongo.md::chunk::0", "auth.md::packet::0", "plain.md::chunk::0"]
+                results = {(r.source_file, r.record_type): r for r in index.search("E11000 duplicate key")}
+                chunk = results["mongo.md", "chunk"]
+                self.assertIsNone(chunk.context_packet)
+                self.assertEqual(chunk.canonical_packet["source"], "mongo.md")
+                self.assertEqual(chunk.canonical_packet["kind"], "reference")
+                packet = results["auth.md", "packet"]
+                self.assertEqual(packet.canonical_packet, packet.context_packet)
+                # No packet compiles from loose prose; its trust says so.
+                trust = results["plain.md", "chunk"].canonical_packet
+                self.assertEqual(
+                    (trust["source"], trust["schema_health"], trust["freshness_state"], trust["evidence_state"]),
+                    ("plain.md", "incomplete", "unknown", "missing"),
+                )
+                self.assertIs(trust["verification_required"], True)
+
+    def test_evidence_changed_penalty_comes_from_the_settings(self) -> None:
+        with TemporaryDirectory() as tmp:
+            scores = []
+            for penalty in (0.0, 0.2):  # the notes' evidence files do not exist
+                index = self._build_index(Path(tmp), evidence_changed_penalty=penalty)
+                scores.append(index.search("zzz")[0].score)
+            self.assertAlmostEqual(scores[0] - scores[1], 0.2)
 
     def test_evidence_provenance_is_surfaced_in_packet(self) -> None:
         with TemporaryDirectory() as tmp:

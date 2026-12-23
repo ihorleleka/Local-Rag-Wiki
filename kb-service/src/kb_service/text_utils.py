@@ -1,12 +1,15 @@
 ﻿from __future__ import annotations
 
 import hashlib
+import posixpath
 import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
+from urllib.parse import unquote
 
 WIKILINK_PATTERN = re.compile(r"\[\[([^\]|#]+)")
+MARKDOWN_LINK_PATTERN = re.compile(r"\]\(\s*(?:<([^<>\n]*)>|([^\s()]+))")
 HEADING_PATTERN = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
 LIST_ITEM_PATTERN = re.compile(r"^\s*(?:[-*+] |\d+[.)] )")
 
@@ -125,6 +128,9 @@ def markdown_chunks(
             f"{'#' * min(level, 6)} {title}"
             for level, title in enumerate(heading_path, start=1)
         )
+        if token_count(prefix) > token_budget // 2:
+            # Leave room for the section itself, however long its headings are.
+            prefix = split_to_token_windows(prefix, max(1, token_budget // 2 - 2))[0]
         section_id = f"section-{section_index}"
         current_blocks: list[str] = []
 
@@ -190,7 +196,32 @@ def extract_links(markdown: str) -> list[str]:
     return links
 
 
+def markdown_link_paths(markdown: str, source: str) -> set[str]:
+    """Wiki-relative paths that ``[text](target)`` links in the note ``source`` point at."""
+    paths: set[str] = set()
+    for match in MARKDOWN_LINK_PATTERN.finditer(markdown):
+        target = unquote((match.group(1) or match.group(2) or "").split("#", 1)[0].strip())
+        if not target or re.match(r"[A-Za-z][A-Za-z0-9+.-]*:", target):
+            continue
+        path = posixpath.normpath(posixpath.join("/", posixpath.dirname(source), target))
+        # Joined below "/", a target that climbs out of the wiki would come back in.
+        climbed = posixpath.normpath(posixpath.join(posixpath.dirname(source), target))
+        if target.startswith("/") or not climbed.startswith("../"):
+            paths.add(path.lstrip("/"))
+    return paths
+
+
 def relative_md_paths(root: Path) -> Iterable[Path]:
+    """Every Markdown file of the wiki; links that lead out of it are not part of it."""
+    real_root = root.resolve()
+    inside: dict[Path, bool] = {}
     for file in sorted(root.rglob("*.md")):
+        folder = file.parent
+        if folder not in inside:
+            inside[folder] = folder.resolve().is_relative_to(real_root)
+        if not inside[folder] or (
+            file.is_symlink() and not file.resolve().is_relative_to(real_root)
+        ):
+            continue
         if file.is_file():
             yield file.relative_to(root)

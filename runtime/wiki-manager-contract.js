@@ -3,12 +3,12 @@ const fs = require("fs");
 const path = require("path");
 
 // Single source of truth for the shared release version. Both kb-service and
-// wiki-kit ride the same Git tag (see the repository README "Versioning"), so
+// wiki-kit ride the same Git tag (see "Development" in docs/technical.md), so
 // the image tag, current service version, and reported wiki-kit version all
 // derive from this constant. Schema 9 / tool contract 11 is the current
 // compatibility line, so only the current release is supported; older images
 // classify as incompatible rather than merely outdated.
-const CURRENT_SERVICE_VERSION = "0.7.0";
+const CURRENT_SERVICE_VERSION = "0.8.0";
 const IMAGE_REPOSITORY = "ihorleleka/project-rag-wiki";
 const DEFAULT_IMAGE = `${IMAGE_REPOSITORY}:${CURRENT_SERVICE_VERSION}`;
 
@@ -86,6 +86,29 @@ function deriveResourceNames(repositoryRoot, env = process.env) {
   };
 }
 
+// Finds the docker CLI on PATH. Windows looks for a bare command name in the
+// working directory first, and npx puts the project's node_modules/.bin on PATH;
+// neither may decide which program runs, because the repository controls both.
+function resolveDockerCommand({ env = process.env, repositoryRoot = process.cwd() } = {}) {
+  const windows = process.platform === "win32";
+  const pathName = Object.keys(env).find((name) => (windows ? name.toUpperCase() : name) === "PATH");
+  const excluded = [repositoryRoot, process.cwd()].map(canonicalRepositoryRoot);
+  for (const entry of (env[pathName] || "").split(path.delimiter)) {
+    const directory = entry.replace(/^"(.*)"$/, "$1");
+    if (!path.isAbsolute(directory) || /[\\/]node_modules[\\/]/i.test(`${directory}/`)) continue;
+    if (excluded.includes(canonicalRepositoryRoot(directory))) continue;
+    const candidate = path.join(directory, windows ? "docker.exe" : "docker");
+    try {
+      if (!fs.statSync(candidate).isFile()) continue;
+      fs.accessSync(candidate, fs.constants.X_OK);
+      return candidate;
+    } catch {
+      // Not here; try the next PATH entry.
+    }
+  }
+  throw Object.assign(new Error("docker was not found on PATH"), { code: "ENOENT" });
+}
+
 function parseVersion(input) {
   const match = String(input || "").match(/^(\d+)\.(\d+)\.(\d+)$/);
   return match ? match.slice(1).map(Number) : null;
@@ -125,4 +148,5 @@ module.exports = {
   classifyCompatibility,
   classifyServiceVersion,
   deriveResourceNames,
+  resolveDockerCommand,
 };

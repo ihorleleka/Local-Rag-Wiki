@@ -130,6 +130,21 @@ class StoreTests(unittest.TestCase):
         hits = self.store.lexical_search(["hotword"], 10, None, set())
         self.assertEqual({h[0] for h in hits}, {f"a{i}" for i in range(6)})
 
+    def test_note_records_reads_only_the_named_notes(self):
+        self.store.write_manifest({"files": {"a.md": {"h": 1}, "b.md": {"h": 2}}})
+        self.assertEqual(self.store.note_records({"b.md", "gone.md"}), {"b.md": {"h": 2}})
+        self.assertEqual(self.store.note_records(set()), {})
+
+    def test_unfinished_paths_last_until_the_next_manifest_write(self):
+        self.assertEqual(self.store.unfinished_paths(), set())
+        self.store.write_manifest({"files": {"a.md": {"h": 1}}})
+        revision = self.store.revision()
+        self.store.mark_unfinished({"a.md", "new.md"})
+        self.assertEqual(self.store.unfinished_paths(), {"a.md", "new.md"})
+        self.assertEqual(self.store.revision(), revision)
+        self.store.write_manifest({"files": {"a.md": {"h": 1}}})
+        self.assertEqual(self.store.unfinished_paths(), set())
+
     def test_note_paths_lists_manifest_paths_only(self):
         self.assertEqual(self.store.note_paths(), [])
         self.store.write_manifest({"files": {"b.md": {"h": 1}, "a.md": {"h": 2}}})

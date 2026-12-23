@@ -23,12 +23,9 @@ jobs:
         python-version: ["3.11", "3.14"]
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: ./.github/actions/python-unit
         with:
           python-version: ${{ matrix.python-version }}
-      # The MCP stack is real; the index (Chroma, models) is faked.
-      - run: python -m pip install fastapi==0.168.1 fastmcp==4.2.10
-      - run: python -m unittest discover -s kb-service/tests -p 'test_*.py'
 
   wiki-kit-runner-integration:
     runs-on: ubuntu-latest
@@ -39,10 +36,12 @@ jobs:
         with:
           node-version: 24
       - run: npm ci
-      - name: Pull pinned MCP image
+      # Built, not pulled: the image of a version that is not released yet does
+      # not exist, and the runner must be tested with the service beside it.
+      - name: Build the pinned MCP image from this checkout
         shell: bash
         run: |
           image=$(node -p "require('./runtime/wiki-manager-contract.js').DEFAULT_IMAGE")
-          docker pull "$image"
+          docker build --build-arg "VERSION=${image##*:}" -t "$image" kb-service
       - name: Exercise Docker and MCP runner
         run: npm run verify:runner

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 import unittest
@@ -14,7 +15,7 @@ if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
 from kb_service import evidence
-from kb_service.evidence import EvidenceInspector, read_head_commit
+from kb_service.evidence import EvidenceInspector, has_git_data, read_head_commit
 
 
 def git(root: Path, *args: str) -> None:
@@ -379,6 +380,313 @@ class EvidenceCommitDiffTests(unittest.TestCase):
             self.assertNotIn("structural", entry)
 
 
+class RepositoryConfigTests(unittest.TestCase):
+    """The inspected repository's own git config must never start a program."""
+
+    def setUp(self) -> None:
+        self._tmp = TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        base = Path(self._tmp.name)
+        self.root = base / "repo"
+        self.root.mkdir()
+        make_repository(self.root)
+        self.first = head_sha(self.root)
+        (self.root / "src" / "Owner.cs").write_text("class Owner { int V; }\n", encoding="utf-8")
+        commit_all(self.root, "second")
+        self.marker = base / "marker"
+        self.script = base / "program.sh"
+        self.script.write_bytes(f"#!/bin/sh\necho ran >> '{self.marker.as_posix()}'\n".encode())
+        self.script.chmod(0o755)
+
+    def attributes(self, line: str) -> None:
+        (self.root / ".git" / "info").mkdir(exist_ok=True)
+        (self.root / ".git" / "info" / "attributes").write_text(line + "\n", encoding="utf-8")
+
+    def assert_nothing_runs(self) -> EvidenceInspector:
+        # A changed timestamp makes git look at the file again, which starts filters.
+        os.utime(self.root / "src" / "Owner.cs", (1, 1))
+        inspector = EvidenceInspector(self.root)
+        report = inspector.inspect(["src/Owner.cs"])
+        self.assertEqual(report.anchors[0].working_tree_state, "clean")
+        self.assertEqual(inspector.anchors_changed_since(report, self.first), ("src/Owner.cs",))
+        self.assertEqual(read_head_commit(self.root), head_sha(self.root))
+        self.assertFalse(self.marker.exists(), "a program from the repository config ran")
+        return inspector
+
+    def test_fsmonitor(self) -> None:
+        git(self.root, "config", "core.fsmonitor", self.script.as_posix())
+        self.assert_nothing_runs()
+
+    def test_diff_programs(self) -> None:
+        git(self.root, "config", "diff.external", self.script.as_posix())
+        git(self.root, "config", "diff.mark.command", self.script.as_posix())
+        git(self.root, "config", "diff.mark.textconv", self.script.as_posix())
+        self.attributes("*.cs diff=mark")
+        self.assert_nothing_runs()
+
+    def test_filters(self) -> None:
+        # "a=b" cannot be overridden with `git -c`, which splits at the first "=".
+        for name in ("mark", "a=b", "Mixed.Case"):
+            for key in ("clean", "process"):
+                with self.subTest(name=name, key=key):
+                    git(self.root, "config", f"filter.{name}.{key}", self.script.as_posix())
+                    git(self.root, "config", f"filter.{name}.required", "true")
+                    self.attributes(f"*.cs filter={name}")
+                    self.assert_nothing_runs()
+                    git(self.root, "config", "--remove-section", f"filter.{name}")
+
+    def test_hooks(self) -> None:
+        hooks = self.root / ".git" / "hooks"
+        hooks.mkdir(exist_ok=True)
+        hook = hooks / "post-index-change"
+        hook.write_bytes(self.script.read_bytes())
+        hook.chmod(0o755)
+        self.assert_nothing_runs()
+
+    def test_submodule_config(self) -> None:
+        library = Path(self._tmp.name) / "library"
+        library.mkdir()
+        make_repository(library)
+        git(self.root, "-c", "protocol.file.allow=always", "submodule", "add", "-q", library.as_posix(), "library")
+        commit_all(self.root, "submodule")
+        git(self.root / "library", "config", "core.fsmonitor", self.script.as_posix())
+        git(self.root / "library", "config", "filter.mark.clean", self.script.as_posix())
+        (self.root / ".git" / "modules" / "library" / "info").mkdir(exist_ok=True)
+        (self.root / ".git" / "modules" / "library" / "info" / "attributes").write_text(
+            "*.cs filter=mark\n", encoding="utf-8"
+        )
+        os.utime(self.root / "library" / "src" / "Owner.cs", (1, 1))
+        self.marker.unlink(missing_ok=True)
+        self.assert_nothing_runs()
+
+    def test_index_is_not_rewritten(self) -> None:
+        index = self.root / ".git" / "index"
+        before = index.read_bytes()
+        self.assert_nothing_runs()
+        self.assertEqual(index.read_bytes(), before)
+
+    def test_missing_objects_are_not_fetched(self) -> None:
+        for key, value in {
+            "core.repositoryFormatVersion": "1",
+            "extensions.partialClone": "origin",
+            "remote.origin.promisor": "true",
+            "remote.origin.url": f"ext::sh {self.script.as_posix()}",
+            "protocol.ext.allow": "always",
+        }.items():
+            git(self.root, "config", key, value)
+        self.assertIsNone(self.assert_nothing_runs().resolve_commit("1" * 40))
+        self.assertFalse(self.marker.exists(), "git fetched a missing object")
+
+
+class GitEnvironmentTests(unittest.TestCase):
+    def test_worktree_is_read_through_git_dir_and_work_tree(self) -> None:
+        with TemporaryDirectory() as tmpdir:
+            main = Path(tmpdir) / "main"
+            main.mkdir()
+            make_repository(main)
+            tree = Path(tmpdir) / "tree"
+            git(main, "worktree", "add", "-q", str(tree))
+            (tree / "src" / "Owner.cs").write_text("class Owner { int V; }\n", encoding="utf-8")
+            commit_all(tree, "in the worktree")
+            head = head_sha(tree)
+            git_dir = main / ".git" / "worktrees" / "tree"
+            # As in the container: the pointer file names a path that does not exist there.
+            (tree / ".git").unlink()  # hidden on Windows, so it cannot be overwritten in place
+            (tree / ".git").write_text("gitdir: /missing/worktrees/tree\n", encoding="utf-8")
+
+            self.assertIsNone(read_head_commit(tree))
+            with patch.dict(os.environ, {"GIT_DIR": str(git_dir), "GIT_WORK_TREE": str(tree)}):
+                self.assertEqual(read_head_commit(tree), head)
+                inspector = EvidenceInspector(tree)
+                report = inspector.inspect(["glob: src/*.cs"])
+                self.assertEqual(report.state, "present")
+                self.assertEqual(report.anchors[0].working_tree_state, "clean")
+                self.assertIsNotNone(inspector.changed_paths_since("HEAD~1"))
+
+    def test_git_data_is_detected_without_running_git(self) -> None:
+        with TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            nested = root / "nested"
+            nested.mkdir()
+            with patch("kb_service.evidence.subprocess.run", side_effect=AssertionError):
+                with patch.dict(os.environ):
+                    os.environ.pop("GIT_DIR", None)
+                    self.assertFalse(has_git_data(nested))
+                    (root / ".git").write_text("gitdir: /missing\n", encoding="utf-8")
+                    self.assertTrue(has_git_data(root))
+                    self.assertTrue(has_git_data(nested))
+                    (root / ".git").unlink()
+                    os.environ["GIT_DIR"] = "/missing"
+                    self.assertTrue(has_git_data(root))
+
+
+class DiffCacheTests(unittest.TestCase):
+    setUp = EvidenceCommitDiffTests.setUp
+
+    def git_calls(self, cache: dict, commit: str) -> tuple[list[str], object]:
+        inspector = EvidenceInspector(self.root, wiki_root=self.root / "wiki", diff_cache=cache)
+        calls: list[str] = []
+        original = inspector._git
+
+        def counting(*args: str):
+            calls.append(args[0])
+            return original(*args)
+
+        with patch.object(inspector, "_git", side_effect=counting):
+            result = inspector.changed_paths_since(commit)
+        return calls, result
+
+    def test_diffs_are_reused_until_head_moves(self) -> None:
+        cache: dict = {}
+        (self.root / "src" / "a.py").write_text("a = 2\n", encoding="utf-8")
+        commit_all(self.root, "edit a")
+        self.assertEqual(self.git_calls(cache, self.c1)[0], ["rev-parse", "diff"])
+        calls, result = self.git_calls(cache, self.c1)
+        self.assertEqual((calls, result), ([], {"src/a.py": "M"}))
+
+        (self.root / "src" / "b.py").write_text("b = 1\n", encoding="utf-8")
+        commit_all(self.root, "add b")
+        calls, result = self.git_calls(cache, self.c1)
+        self.assertEqual(result, {"src/a.py": "M", "src/b.py": "A"})
+        self.assertEqual({head for _, head in cache}, {head_sha(self.root)})
+
+    def test_failures_are_not_cached(self) -> None:
+        cache: dict = {}
+        self.assertIsNone(self.git_calls(cache, "deadbeef")[1])
+        failed = subprocess.CompletedProcess([], 128, "", "fatal")
+        inspector = EvidenceInspector(self.root, diff_cache=cache)
+        real = inspector._git
+        with patch.object(
+            inspector, "_git", side_effect=lambda *args: failed if args[0] == "diff" else real(*args)
+        ):
+            self.assertIsNone(inspector.changed_paths_since(self.c1))
+        self.assertEqual(cache, {})
+
+    @unittest.skipIf(os.name == "nt" or sys.platform == "darwin", "needs byte file names")
+    def test_undecodable_file_names_do_not_break_the_diff(self) -> None:
+        (self.root / "src" / os.fsdecode(b"caf\xe9.py")).write_text("x\n", encoding="utf-8")
+        commit_all(self.root, "latin-1 name")
+        inspector = self.git_calls({}, self.c1)
+        self.assertIsNotNone(inspector[1])
+
+
+    @unittest.skipIf(os.name == "nt" or sys.platform == "darwin", "needs byte file names")
+    def test_undecodable_file_names_do_not_break_a_folder_anchor(self) -> None:
+        git(self.root, "config", "core.quotepath", "false")
+        (self.root / "src" / os.fsdecode(b"caf\xe9.py")).write_text("x\n", encoding="utf-8")
+        before = EvidenceInspector(self.root).inspect(["dir: src"])
+        git(self.root, "add", ".")
+        git(self.root, "commit", "--quiet", "-m", "latin-1 name")
+        after = EvidenceInspector(self.root).inspect(["dir: src", "glob: src/*.py"], before.snapshot)
+        self.assertIn(os.fsdecode(b"src/caf\xe9.py"), after.anchors[0].files)
+        self.assertEqual(after.changed_targets, ())
+
+
+class OddInputTests(unittest.TestCase):
+    setUp = EvidenceCommitDiffTests.setUp
+
+    def test_identity_of_a_name_that_is_not_utf8(self) -> None:
+        inspector = EvidenceInspector(self.root)
+        odd, plain = "src/caf\udce9.py", "src/a.py"
+        identities = {
+            inspector._identity_for_files(files, structural=structural)
+            for files in ([odd, plain], [plain])
+            for structural in (True, False)
+        }
+        self.assertEqual(len(identities), 4)
+
+    def test_a_commit_git_could_not_take_as_an_argument_is_unknown(self) -> None:
+        inspector = EvidenceInspector(self.root)
+        report = inspector.inspect(["src/a.py"])
+        self.assertIsNotNone(inspector.head_commit())
+        with patch.object(evidence, "_run_git", side_effect=AssertionError("git was started")):
+            for commit in ("\0", "abc\0def", "a" * 200_000, "a\nb", "\ud800", "", "  ", "--all"):
+                with self.subTest(commit=commit[:10]):
+                    self.assertIsNone(inspector.resolve_commit(commit))
+                    self.assertIsNone(inspector.anchors_changed_since(report, commit))
+
+
+class FilteredFileTests(unittest.TestCase):
+    """Files with a `filter` attribute (git-lfs): git stores other bytes than the folder holds."""
+
+    ANCHOR = "assets/logo.svg"
+
+    def setUp(self) -> None:
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        make_repository(self.root)
+        git(self.root, "config", "filter.upper.clean", "tr a-z A-Z")
+        (self.root / ".gitattributes").write_text("assets/* filter=upper\nassets/plain* -filter\n", encoding="utf-8")
+        (self.root / "assets").mkdir()
+        self.file = self.root / "assets" / "logo.svg"
+        self.edit("one\n")
+        (self.root / "assets" / "plain.txt").write_text("one\n", encoding="utf-8")
+        commit_all(self.root, "assets")
+        stored = subprocess.run(
+            ["git", "-C", str(self.root), "show", f"HEAD:{self.ANCHOR}"], capture_output=True, check=True
+        ).stdout
+        self.assertEqual(stored.strip(), b"ONE")
+        self.first = head_sha(self.root)
+        self.snapshot = self.inspect().snapshot
+
+    def edit(self, text: str) -> None:
+        self.file.write_text(text, encoding="utf-8")
+
+    def inspect(self, anchor: str = ANCHOR, previous=None):
+        return EvidenceInspector(self.root).inspect([anchor], previous)
+
+    def touch(self) -> None:
+        os.utime(self.file, (1, 1))
+
+    def test_touching_a_filtered_file_is_not_drift(self) -> None:
+        # Configured in the repository, or only on the host, which the container cannot see.
+        for configured in (True, False):
+            with self.subTest(configured=configured):
+                if not configured:
+                    git(self.root, "config", "--remove-section", "filter.upper")
+                self.touch()
+                report = self.inspect(previous=self.snapshot)
+                self.assertEqual(report.changed_targets, ())
+                self.assertEqual(report.anchors[0].working_tree_state, "clean")
+
+    def test_a_committed_change_is_drift_once(self) -> None:
+        self.edit("two\n")
+        commit_all(self.root, "edit")
+        self.touch()
+        report = self.inspect(previous=self.snapshot)
+        self.assertEqual(report.changed_targets, (self.ANCHOR,))
+        self.assertEqual(EvidenceInspector(self.root).anchors_changed_since(report, self.first), (self.ANCHOR,))
+        self.touch()
+        self.assertEqual(self.inspect(previous=report.snapshot).changed_targets, ())
+
+    def test_a_staged_change_is_drift_and_its_commit_is_not_drift_again(self) -> None:
+        for number, touched in enumerate((True, False)):
+            with self.subTest(touched=touched):
+                snapshot = self.inspect().snapshot
+                self.edit(f"edit {number}\n")
+                self.touch()  # older than the index, or git would read it again anyway
+                git(self.root, "add", ".")
+                if touched:
+                    os.utime(self.file, (2, 2))
+                staged = self.inspect(previous=snapshot)
+                self.assertEqual(staged.changed_targets, (self.ANCHOR,))
+                self.assertEqual(staged.anchors[0].working_tree_state, "modified_or_untracked")
+                git(self.root, "commit", "-m", "edit")
+                self.assertEqual(self.inspect(previous=staged.snapshot).changed_targets, ())
+
+    def test_deleting_a_filtered_file_is_drift(self) -> None:
+        self.file.unlink()
+        report = self.inspect(previous=self.snapshot)
+        self.assertEqual((report.changed_targets, report.state), ((self.ANCHOR,), "missing"))
+
+    def test_an_uncommitted_edit_still_counts_without_a_filter(self) -> None:
+        snapshot = self.inspect("assets/plain.txt").snapshot
+        (self.root / "assets" / "plain.txt").write_text("two\n", encoding="utf-8")
+        report = self.inspect("assets/plain.txt", snapshot)
+        self.assertEqual(report.changed_targets, ("assets/plain.txt",))
+
+
 class GitTimeoutTests(unittest.TestCase):
     def timeout(self, *args, **kwargs):
         raise subprocess.TimeoutExpired(args[0], kwargs.get("timeout", 0))
@@ -406,14 +714,15 @@ class GitTimeoutTests(unittest.TestCase):
         completed = subprocess.CompletedProcess([], 0, "", "")
         with patch(
             "kb_service.evidence.subprocess.run",
-            side_effect=[completed, subprocess.TimeoutExpired("git", 60), completed],
+            side_effect=[completed, completed, subprocess.TimeoutExpired("git", 60), completed],
         ) as run:
             with TemporaryDirectory() as tmpdir:
-                inspector = EvidenceInspector(Path(tmpdir))  # ls-files, then status times out
-                self.assertEqual(run.call_count, 2)
+                # ls-files, the filter listing, then status times out
+                inspector = EvidenceInspector(Path(tmpdir))
+                self.assertEqual(run.call_count, 3)
                 self.assertNotEqual(inspector._git("log").returncode, 0)
                 self.assertNotEqual(inspector._git("diff").returncode, 0)
-        self.assertEqual(run.call_count, 2)
+        self.assertEqual(run.call_count, 3)
 
 
 if __name__ == "__main__":

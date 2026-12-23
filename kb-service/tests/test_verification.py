@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import datetime
+import itertools
+import re
 import sys
 import unittest
 from pathlib import Path
@@ -191,6 +193,181 @@ class RenderFrontmatterTests(unittest.TestCase):
                 with self.assertRaises(ValueError) as ctx:
                     render_frontmatter_update(note, self.NEW, None)
                 self.assertEqual(str(ctx.exception), "no_frontmatter")
+
+
+# Frontmatter shapes. ⟦...⟧ is the old verification text, which must go; ⟨...⟩ is the
+# old last_verified value, which must be replaced; every other byte must survive.
+BLOCK_SHAPES = {
+    "plain": "id: a\n",
+    "empty": "",
+    "comments only": "# nothing here yet\n",
+    "inline comments": "id: a  # the id\nlast_verified: ⟨2026-01-01⟩   # by hand\ntags: [x, 'y']\n",
+    "quoted date": 'last_verified : ⟨"2026-01-01"⟩ # c\n"id": a\n',
+    "quoted date key": "'last_verified': ⟨2026-01-01⟩\nid: a\n",
+    "empty date": "last_verified:⟨⟩ # todo\nid: a\n",
+    "repeated date": "last_verified: ⟨2025-01-01⟩\nid: a\nlast_verified: ⟨2026-01-01⟩\n",
+    "old block": "id: a\n⟦verification:\n  commit: old\n\n  by: human\n⟧\n# about status\nstatus: active\n",
+    "column-0 comment in block": (
+        "id: a\n⟦verification:\n  by: human\n⟧# checked after 0.6\n⟦  result: confirmed\n⟧status: active\n"
+    ),
+    "indented comment in block": "⟦verification:\n  # who\n  by: human\n  # end\n⟧status: active\n",
+    "comment after block": "id: a\n⟦verification:\n  by: human\n⟧# the end\n\n",
+    "double-quoted key": 'id: a\n⟦"verification":\n  by: human\n⟧status: active\n',
+    "single-quoted key": "⟦'verification':\n  by: human\n⟧status: active\n",
+    "space before colon": "id: a\n⟦verification :\n  by: human\n⟧status: active\n",
+    "explicit key": "id: a\n⟦? verification\n: by: human\n⟧status: active\n",
+    "one-line block": "⟦verification: {by: human, scope: 'x'} # c\n⟧status: active\n",
+    "multi-line flow block": "⟦verification: {by: human,\n  scope: x\n}\n⟧status: active\n",
+    "sequence at column 0": "⟦verification:\n- a\n- b\n⟧status: active\n",
+    "scalar block": "⟦verification: |\n  by: human\n\n  x\n⟧status: active\n",
+    "repeated block": "⟦verification:\n  by: human\n⟧id: a\n⟦verification: old\n⟧",
+    "keys inside text": "note: |\n  verification: text\n  last_verified: text\nlast_verified: ⟨2026-01-01⟩\n",
+    "key text in a quoted value": 'note: "one\n\n  verification: two\n  last_verified: x"\nid: a\n',
+    "nested keys": "meta:\n  verification: keep\n  last_verified: 2020-01-01\nid: a\n",
+    "similar keys": "verification_note: x\nverification:note: y\nlast_verified_by: z\n",
+    "anchors": "base: &b {x: 1}\nother: *b\n⟦verification: *b\n⟧tags: &t [x]\nmore: *t\n",
+    "merge key": "base: &b {verification: old, k: 1}\n<<: *b\nid: a\n",
+    "indented root": "  id: a\n⟦  verification:\n    by: human\n⟧  last_verified: ⟨2026-01-01⟩ # c\n",
+    "odd values": "x: .nan\ny: {404: [~, 1.0, 1, yes]}\nwhen: 2026-01-01T10:00:00Z\nz: !!binary aGk=\n",
+    "emoji": 'title: "\U0001f680 café"\n\U0001f680: \U0001f469\u200d\U0001f4bb\n⟦verification:\n  scope: \U0001f680\n⟧# \U0001f680\n',
+    "unicode separators": 'title: "a\u2028  b\u0085  c"\n# x\u2028⟦verification: {by: human}\u2029⟧last_verified: ⟨2026-01-01⟩\u2028id: a\n',
+    "kept trailing newlines": "id: a\nnote: |+\n  text\n\n\n",
+    "blank lines": "\nid: a\n\n\nstatus: active\n\n",
+}
+SCOPES = (
+    "checked it",
+    "\U0001f680 routes \U0001f469\u200d\U0001f4bb",
+    'He said: "x" # y \\ {z}, [\'q\']',
+    "a\u2028b\u2029c\u0085d\ufeffe\x7ff\tg caf\u00e9",
+)
+BODIES = ("# Body\n\ntext\n", "", "last\n---\nverification:\n  by: x\n---\n\u2028\U0001f680 no newline")
+
+
+def _expected_block(shape: str, verification: dict, last_verified: str | None) -> str:
+    front = re.sub("⟦.*?⟧", "", shape, flags=re.S)
+    if last_verified is None:
+        front = re.sub("[⟨⟩]", "", front)
+    else:
+        front = front.replace("⟨⟩", f" {last_verified}")
+        front = re.sub("⟨.*?⟩", last_verified, front)
+    indent = "  " if shape.startswith("  ") else ""
+    if last_verified is not None and "⟨" not in shape:
+        front += f"{indent}last_verified: {last_verified}\n"
+    front += f"{indent}verification:\n"
+    for key, value in verification.items():
+        escaped = "".join(
+            f"\\U{ord(c):08X}" if ord(c) > 0xFFFF
+            else f"\\u{ord(c):04x}" if ord(c) > 0x7E
+            else {'"': '\\"', "\\": "\\\\", "\t": "\\t"}.get(c, c)
+            for c in value
+        )
+        front += f'{indent}  {key}: "{escaped}"\n'
+    return front
+
+
+class RenderShapesTests(unittest.TestCase):
+    """Many frontmatter shapes, line endings and scopes against an exact expected result."""
+
+    DATE = "2026-12-17"
+    BASE = {"commit": "deadbeef", "date": DATE, "by": "agent", "result": "confirmed"}
+
+    def _others(self, metadata: dict) -> str:
+        return repr([(k, v) for k, v in metadata.items() if k not in ("verification", "last_verified")])
+
+    def _check(self, note: str, expected: str, verification: dict, last_verified: str | None) -> None:
+        before = frontmatter.loads(note.lstrip("\ufeff"))
+        out = render_frontmatter_update(note, verification, last_verified)
+        self.assertEqual(out, expected)
+        after = frontmatter.loads(out.lstrip("\ufeff"))
+        self.assertEqual(after.metadata["verification"], verification)
+        self.assertEqual(self._others(after.metadata), self._others(before.metadata))
+        self.assertEqual(after.content, before.content)
+        wanted = before.metadata.get("last_verified") if last_verified is None else datetime.date(2026, 12, 17)
+        self.assertEqual(after.metadata.get("last_verified"), wanted)
+        self.assertEqual(render_frontmatter_update(out, verification, last_verified), out, "repeat call changed it")
+
+    def test_block_shapes_change_only_what_is_meant(self):
+        for (name, shape), nl, bom, last_verified in itertools.product(
+            BLOCK_SHAPES.items(), ("\n", "\r\n"), ("", "\ufeff"), (None, self.DATE)
+        ):
+            for scope, body in itertools.product(SCOPES, BODIES):
+                with self.subTest(shape=name, nl=nl, bom=bom, last_verified=last_verified, scope=scope, body=body):
+                    verification = {**self.BASE, "scope": scope}
+                    old = re.sub("[⟦⟧⟨⟩]", "", shape)
+                    new = _expected_block(shape, verification, last_verified)
+                    note, expected = (
+                        bom + f"---\n{front}---\n{body}".replace("\n", nl) for front in (old, new)
+                    )
+                    self._check(note, expected, verification, last_verified)
+
+    def test_flow_shapes_change_only_what_is_meant(self):
+        cases = (
+            ("{id: a, status: active}\n", "{NEW, id: a, status: active}\n"),
+            ("{}\n", "{NEW, }\n"),
+            ("# c\n{ # d\n  id: a,\n  tags: [x, {y: z}],\n}\n", "# c\n{NEW,  # d\n  id: a,\n  tags: [x, {y: z}],\n}\n"),
+            (
+                '{"id": "\U0001f680", "verification": {"by": "human"}, "last_verified": "2026-01-01"}\n',
+                '{"id": "\U0001f680", "verification": BLOCK, "last_verified": 2026-12-17}\n',
+            ),
+            (
+                "{verification: , last_verified: 2026-01-01 , id: a}\n",
+                "{verification: BLOCK , last_verified: 2026-12-17 , id: a}\n",
+            ),
+        )
+        verification = {**self.BASE, "scope": "x \U0001f680"}
+        block = (
+            '{commit: "deadbeef", date: "2026-12-17", by: "agent", result: "confirmed", '
+            'scope: "x \\U0001F680"}'
+        )
+        for (old, new), nl in itertools.product(cases, ("\n", "\r\n")):
+            with self.subTest(front=old, nl=nl):
+                new = new.replace("NEW", "last_verified: 2026-12-17, verification: BLOCK").replace("BLOCK", block)
+                note, expected = (f"---\n{front}---\nbody\n".replace("\n", nl) for front in (old, new))
+                self._check(note, expected, verification, self.DATE)
+
+    def test_block_style_date_value_is_replaced(self):
+        for value in ("|\n  2026-01-01\n", "\n  2026-01-01\n", "\n  by: me\n  at: 2026-01-01\n", "\n- 2026-01-01\n"):
+            with self.subTest(value=value):
+                out = render_frontmatter_update(
+                    f"---\nid: a\nlast_verified: {value}status: active\n---\nb\n", self.BASE, self.DATE
+                )
+                metadata = frontmatter.loads(out).metadata
+                self.assertEqual(metadata["last_verified"], datetime.date(2026, 12, 17))
+                self.assertEqual((metadata["id"], metadata["status"]), ("a", "active"))
+                self.assertEqual(out.count("2026-01-01"), 0)
+
+    def test_mixed_line_endings_survive(self):
+        note = "---\r\nid: a\nstatus: active\r\n---\nbody\r\n"
+        out = render_frontmatter_update(note, self.BASE, None)
+        self.assertTrue(out.startswith("---\r\nid: a\nstatus: active\r\nverification:\r\n"), out)
+        self.assertTrue(out.endswith("\r\n---\nbody\r\n"), out)
+
+    def test_refuses_when_the_result_would_not_be_what_was_meant(self):
+        fronts = {
+            "invalid YAML": "title: Foo: bar\n",
+            "invalid date": "id: a\nwhen: 2026-13-45\n",
+            "key that is not text": "id: a\n404: x\n",
+            "plain text": "just text\n",
+            "list": "- a\n- b\n",
+            "document end": "id: a\n...\n",
+            "old block used elsewhere": "verification: &v {by: human}\ncopy: *v\n",
+            "byte order mark after the fence": "\ufeffid: a\n",
+            "tab indentation": "id:\n\tx: 1\n",
+        }
+        for name, front in fronts.items():
+            for nl in ("\n", "\r\n"):
+                with self.subTest(front=name, nl=nl):
+                    with self.assertRaises(ValueError) as ctx:
+                        render_frontmatter_update(
+                            f"---\n{front}---\nb\n".replace("\n", nl), self.BASE, self.DATE
+                        )
+                    self.assertEqual(str(ctx.exception), "invalid_frontmatter")
+
+    def test_refuses_a_scope_yaml_cannot_hold(self):
+        with self.assertRaises(ValueError) as ctx:
+            render_frontmatter_update("---\nid: a\n---\nb\n", {**self.BASE, "scope": "\ud800"}, None)
+        self.assertEqual(str(ctx.exception), "invalid_frontmatter")
+
 
 TODAY = datetime.date(2026, 12, 17)
 KINDS = frozenset({"rule", "decision"})

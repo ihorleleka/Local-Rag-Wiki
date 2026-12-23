@@ -14,6 +14,11 @@ const HF_CACHE_VOLUME = `${CONTAINER_NAME}-hf-cache`;
 const FAILURE_CONTAINER_NAME = `${CONTAINER_NAME}-bad`;
 const FAILURE_KB_VOLUME = `${FAILURE_CONTAINER_NAME}-kb-data`;
 const TIMEOUT_MS = 120000;
+// One command at a time, above the CLI's own 200 s limit for starting a container.
+const COMMAND_TIMEOUT_MS = 240000;
+// Far above a normal run of two to three minutes.
+const TIME_LIMIT_MS = 15 * 60 * 1000;
+let currentStep = "setup";
 const { DEFAULT_IMAGE } = require(path.join(
   ROOT,
   "runtime",
@@ -40,42 +45,46 @@ function run(command, args, options = {}) {
     encoding: "utf8",
     stdio: "pipe",
     windowsHide: true,
+    timeout: COMMAND_TIMEOUT_MS,
     ...options,
   });
   if (result.status !== 0) {
     fail(
-      `${command} ${args.join(" ")} exited with ${result.status}`,
+      `${command} ${args.join(" ")} ${result.error ? `failed: ${result.error.message}` : `exited with ${result.status}`}`,
       `${result.stdout || ""}${result.stderr || ""}`.trim()
     );
   }
   return result.stdout.trim();
 }
 
+const children = new Set();
+const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+
+// Everything this run may have created carries its name prefix.
+function listLeftovers() {
+  const list = (args) =>
+    run("docker", args).split(/\s+/).filter((name) => name === CONTAINER_NAME || name.startsWith(`${CONTAINER_NAME}-`));
+  return {
+    containers: list(["ps", "-a", "--filter", `name=${CONTAINER_NAME}`, "--format", "{{.Names}}"]),
+    volumes: list(["volume", "ls", "--filter", `name=${CONTAINER_NAME}`, "--format", "{{.Name}}"]),
+  };
+}
+
+// Removes this run's containers and volumes and fails when something stays. A
+// runner that was killed may leave a `docker run` behind that finishes later, so
+// the check has to come out clean twice.
 function cleanup() {
-  spawnSync("docker", ["rm", "-f", CONTAINER_NAME, FAILURE_CONTAINER_NAME], {
-    cwd: ROOT,
-    encoding: "utf8",
-    stdio: "ignore",
-    windowsHide: true,
-  });
-  spawnSync("docker", ["volume", "rm", KB_VOLUME], {
-    cwd: ROOT,
-    encoding: "utf8",
-    stdio: "ignore",
-    windowsHide: true,
-  });
-  spawnSync("docker", ["volume", "rm", HF_CACHE_VOLUME], {
-    cwd: ROOT,
-    encoding: "utf8",
-    stdio: "ignore",
-    windowsHide: true,
-  });
-  spawnSync("docker", ["volume", "rm", FAILURE_KB_VOLUME], {
-    cwd: ROOT,
-    encoding: "utf8",
-    stdio: "ignore",
-    windowsHide: true,
-  });
+  for (const child of children) child.kill("SIGKILL");
+  let clean = 0;
+  for (let attempt = 0; attempt < 20 && clean < 2; attempt += 1) {
+    if (attempt > 0) pause(500);
+    const { containers, volumes } = listLeftovers();
+    clean = containers.length + volumes.length === 0 ? clean + 1 : 0;
+    const quiet = { cwd: ROOT, stdio: "ignore", windowsHide: true, timeout: 60000 };
+    if (containers.length) spawnSync("docker", ["rm", "-f", ...containers], quiet);
+    if (volumes.length) spawnSync("docker", ["volume", "rm", ...volumes], quiet);
+  }
+  if (clean < 2) fail("Could not remove this run's containers and volumes", JSON.stringify(listLeftovers()));
 }
 
 function prepareInstall() {
@@ -120,7 +129,7 @@ function assertDockerUnavailableFailsClearly() {
       ...TEST_ENV,
       DOCKER_HOST: unavailableDockerHost,
       KB_LAZY_INIT: "0",
-      KB_DOCKER_DAEMON_TIMEOUT_MS: "100",
+      KB_DOCKER_DAEMON_TIMEOUT_MS: "10000",
     },
     input: `${JSON.stringify({
       jsonrpc: "2.0",
@@ -248,11 +257,12 @@ function assertContainerRunning() {
 
 function createClient(name, mode = "ndjson", extraEnv = {}) {
   const child = spawn(process.execPath, [RUNNER_PATH], {
-    cwd: SCRATCH_ROOT,
+    cwd: extraEnv.KB_WORKSPACE_ROOT || SCRATCH_ROOT,
     env: { ...TEST_ENV, ...extraEnv },
     stdio: ["pipe", "pipe", "pipe"],
     windowsHide: true,
   });
+  children.add(child);
   let stderr = "";
   let stdoutBuffer = "";
   const pending = new Map();
@@ -301,6 +311,7 @@ function createClient(name, mode = "ndjson", extraEnv = {}) {
   let exitCode = null;
   child.on("exit", (code) => {
     exitCode = code;
+    children.delete(child);
     for (const [id, waiter] of pending) {
       clearTimeout(waiter.timeout);
       waiter.reject(new Error(`${name} exited with ${code} waiting for response ${id}\n${stderr}`));
@@ -591,17 +602,16 @@ function verifyNote(id, anchor) {
 
 // wiki_verify writes the verification block at git HEAD, so the scratch
 // repository must be a git checkout with the anchor committed.
-function initScratchGitRepo(anchor) {
-  const file = path.join(SCRATCH_ROOT, anchor);
+function initScratchGitRepo(anchor, repository = SCRATCH_ROOT) {
+  const file = path.join(repository, anchor);
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, "anchor v1\n", "utf8");
-  const git = (...args) =>
-    run("git", ["-c", "user.name=verify", "-c", "user.email=verify@example.invalid", ...args], {
-      cwd: SCRATCH_ROOT,
-    });
-  git("init", "-q");
-  git("add", anchor);
-  git("commit", "-q", "-m", "anchor");
+  const git = (cwd, ...args) =>
+    run("git", ["-c", "user.name=verify", "-c", "user.email=verify@example.invalid", ...args], { cwd });
+  git(repository, "init", "-q");
+  git(repository, "add", anchor);
+  git(repository, "commit", "-q", "-m", "anchor");
+  return git;
 }
 
 async function assertVerification() {
@@ -668,12 +678,121 @@ async function assertVerification() {
   }
 }
 
+// Several clients that open the same repository at the same moment must end up in
+// one container: created once, never removed, and every call answered. The last
+// round holds the critical moment open: the container exists but does not run yet.
+async function assertConcurrentColdStarts(rounds) {
+  const watcher = spawn("docker", [
+    "events", "--filter", "type=container", "--filter", `container=${CONTAINER_NAME}`,
+    "--filter", "event=create", "--filter", "event=destroy", "--format", "{{.Action}} {{.Actor.ID}}",
+  ], { cwd: ROOT, stdio: ["ignore", "pipe", "ignore"], windowsHide: true });
+  children.add(watcher);
+  let events = "";
+  watcher.stdout.on("data", (chunk) => { events += chunk; });
+  const settle = (ms = 1000) => new Promise((resolve) => setTimeout(resolve, ms));
+  const callAll = (clients) => Promise.all(clients.map(async (client) => {
+    await client.initialize();
+    assertToolCallSucceeded(
+      await client.request(2, "tools/call", { name: "wiki_tree", arguments: {} }),
+      `wiki_tree of ${clients.length} concurrent clients`
+    );
+  }));
+  const assertOneContainer = async (label) => {
+    await settle();
+    const actions = events.trim().split("\n").map((line) => line.split(" ")[0]);
+    if (actions.join() !== "create") fail(`${label} did not share one container`, events);
+  };
+  let container;
+  try {
+    await settle();
+    for (const count of [2, 3]) {
+      for (let round = 1; round <= rounds; round += 1) {
+        events = "";
+        const clients = Array.from({ length: count }, (_, i) => createClient(`race-${count}-${round}-${i}`));
+        try {
+          await callAll(clients);
+          await assertOneContainer(`${count} concurrent cold starts (round ${round})`);
+          container = inspectContainer();
+        } finally {
+          await Promise.all(clients.map((client) => client.close().catch(() => {})));
+          run("docker", ["rm", "-f", CONTAINER_NAME]);
+          await settle();
+        }
+      }
+    }
+
+    events = "";
+    const { Binds, PortBindings } = container.HostConfig;
+    const [{ HostIp, HostPort }] = PortBindings["1111/tcp"];
+    run("docker", [
+      "create", "--name", CONTAINER_NAME, "-p", `${HostIp}:${HostPort}:1111`,
+      ...Binds.flatMap((bind) => ["-v", bind]),
+      ...container.Config.Env.flatMap((entry) => ["-e", entry]),
+      container.Config.Image,
+    ]);
+    const clients = ["a", "b"].map((name) => createClient(`race-created-${name}`));
+    try {
+      const calls = callAll(clients);
+      calls.catch(() => {}); // reported below, after the start
+      await settle(4000);
+      run("docker", ["start", CONTAINER_NAME]);
+      await calls;
+      await assertOneContainer("Clients that found a container being started");
+    } finally {
+      await Promise.all(clients.map((client) => client.close().catch(() => {})));
+      run("docker", ["rm", "-f", CONTAINER_NAME]);
+    }
+  } finally {
+    watcher.kill();
+    children.delete(watcher);
+  }
+}
+
+// In a worktree .git is a file that points outside the mounted checkout. The
+// service must still read the worktree's own HEAD.
+async function assertWorktreeVerification() {
+  const base = `${SCRATCH_ROOT}-worktree`;
+  const repository = path.join(base, "main");
+  const worktree = path.join(base, "linked");
+  fs.rmSync(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  const git = initScratchGitRepo("src/anchor.txt", repository);
+  git(repository, "worktree", "add", "-q", "-b", "linked", worktree);
+  git(worktree, "commit", "-q", "--allow-empty", "-m", "only in the worktree");
+  const head = git(worktree, "rev-parse", "HEAD");
+  const client = createClient("wiki-kit-runner-verifier-worktree", "ndjson", { KB_WORKSPACE_ROOT: worktree });
+  let id = 1;
+  const call = async (name, args) => {
+    id += 1;
+    const response = await client.request(id, "tools/call", { name, arguments: args });
+    assertToolCallSucceeded(response, name);
+  };
+  try {
+    await client.initialize();
+    await call("wiki_write", { path: "worktree-check.md", content: verifyNote("worktree-check", "src/*.txt") });
+    await call("wiki_verify", { path: "worktree-check.md", result: "confirmed", scope: "runner verifier" });
+    const note = fs.readFileSync(path.join(worktree, "wiki", "worktree-check.md"), "utf8");
+    if (!note.includes(head)) fail(`wiki_verify in a worktree did not record its HEAD ${head}`, note);
+    const mounts = inspectContainer().Mounts;
+    if (mounts.find((mount) => mount.Destination === "/repository-git")?.RW !== false) {
+      fail("Expected the worktree's git directory to be mounted read-only", JSON.stringify(mounts));
+    }
+    if (git(worktree, "status", "--porcelain", "--", "src")) fail("The service changed the worktree's git state");
+  } finally {
+    await client.close().catch(() => {});
+    run("docker", ["rm", "-f", CONTAINER_NAME]);
+  }
+}
+
 async function main() {
   cleanup();
   prepareInstall();
   assertNetworkExposureGuard();
   assertDockerUnavailableFailsClearly();
+  currentStep = "unhealthy startup";
   assertUnhealthyStartupFailsClearly();
+  currentStep = "concurrent cold starts";
+  await assertConcurrentColdStarts(2);
+  currentStep = "handshake, tools, status and doctor";
 
   const clientA = createClient("wiki-kit-runner-verifier-a");
   const clientB = createClient("wiki-kit-runner-verifier-b");
@@ -770,9 +889,13 @@ async function main() {
     await clientB.close();
     assertContainerRunning();
 
+    currentStep = "resource notices";
     await assertResourceRefresh();
+    currentStep = "graph";
     await assertGraph();
+    currentStep = "verification";
     await assertVerification();
+    currentStep = "lifecycle commands";
     assertContainerRunning();
 
     if (inspectContainer().Id !== originalContainerId) {
@@ -795,8 +918,12 @@ async function main() {
     });
     if (remaining.status === 0) fail("wiki-kit stop left the repository container present");
 
+    currentStep = "worktree";
+    await assertWorktreeVerification();
+    currentStep = "cleanup";
+
     console.log(
-      `verify-runner: ok (${binding.HostIp}:${binding.HostPort}, handshake ${handshakeSeconds.toFixed(2)}s, cold warm-up ${coldInitializationSeconds.toFixed(2)}s, two clients, resource refresh notices, verification, lifecycle commands)`
+      `verify-runner: ok (${binding.HostIp}:${binding.HostPort}, handshake ${handshakeSeconds.toFixed(2)}s, cold warm-up ${coldInitializationSeconds.toFixed(2)}s, two clients, concurrent cold starts, worktree, resource refresh notices, verification, lifecycle commands)`
     );
   } finally {
     await clientA.close().catch(() => {});
@@ -806,9 +933,28 @@ async function main() {
   }
 }
 
-main().catch((error) => {
-  cleanup();
-  console.error(`verify-runner: ${error.message}`);
-  process.exit(1);
+function cleanupAndExit(code) {
+  try {
+    cleanup();
+  } catch (error) {
+    console.error(`verify-runner: ${error.message}`);
+  }
+  process.exit(code);
+}
+
+for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(signal, () => cleanupAndExit(130));
+
+const limit = setTimeout(() => {
+  console.error(`verify-runner: time limit of ${TIME_LIMIT_MS / 1000}s reached during: ${currentStep}`);
+  cleanupAndExit(1);
+}, TIME_LIMIT_MS);
+
+main().then(() => {
+  clearTimeout(limit);
+  // main() cleaned up. End even if something it used is still open.
+  setTimeout(() => process.exit(0), 2000).unref();
+}, (error) => {
+  console.error(`verify-runner: failed during ${currentStep}: ${error.message}`);
+  cleanupAndExit(1);
 });
 

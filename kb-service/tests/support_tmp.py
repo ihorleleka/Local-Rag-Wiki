@@ -1,6 +1,6 @@
-"""TemporaryDirectory that releases open index.db handles before cleanup.
+"""TemporaryDirectory that releases open index.db and Chroma handles before cleanup.
 
-Windows cannot delete a SQLite file while a connection is open, and the
+Windows cannot delete a SQLite or memory-mapped file while it is open, and the
 indexer tests build a KnowledgeIndex inside the directory they then remove.
 """
 
@@ -31,9 +31,25 @@ if IndexStore.__init__ is _original_init:
     IndexStore.__init__ = _tracking_init
 
 
+def _stop_chroma_under(directory: Path) -> None:
+    """Stop real Chroma systems persisted inside ``directory``.
+
+    Tests replace ``sys.modules["chromadb"]`` with fakes, so look up the
+    submodule that only the real package loads.
+    """
+    shared = sys.modules.get("chromadb.api.shared_system_client")
+    if shared is None:
+        return
+    systems = shared.SharedSystemClient._identifier_to_system
+    for identifier in list(systems):
+        if directory in Path(identifier).parents or directory == Path(identifier):
+            systems.pop(identifier).stop()
+
+
 class TemporaryDirectory(tempfile.TemporaryDirectory):
     def cleanup(self):
         for store in list(_STORES):
             store.close()
+        _stop_chroma_under(Path(self.name))
         gc.collect()
         super().cleanup()

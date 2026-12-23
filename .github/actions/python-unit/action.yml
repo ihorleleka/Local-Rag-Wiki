@@ -1,0 +1,27 @@
+name: Python unit suite
+description: Run the kb-service unit tests. The MCP stack is real; the index (Chroma, models) is faked.
+inputs:
+  python-version:
+    description: Python version to test with
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v7
+      with:
+        python-version: ${{ inputs.python-version }}
+    - name: Install the packages the suite needs, at the versions pyproject.toml pins
+      shell: bash
+      run: |
+        python - > "${RUNNER_TEMP}/unit-requirements.txt" <<'PY'
+        import re, tomllib
+        needed = {"fastapi", "fastmcp", "python-frontmatter"}
+        with open("kb-service/pyproject.toml", "rb") as file:
+            pinned = tomllib.load(file)["project"]["dependencies"]
+        found = {re.split(r"[^\w.-]", item, maxsplit=1)[0]: item for item in pinned}
+        print(*(found[name] for name in sorted(needed)), sep="\n")
+        PY
+        python -m pip install -r "${RUNNER_TEMP}/unit-requirements.txt"
+    - name: Run the unit suite
+      shell: bash
+      run: python -m unittest discover -s kb-service/tests -p 'test_*.py'

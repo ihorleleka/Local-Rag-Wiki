@@ -138,7 +138,7 @@ const TOOLS = [
   },
   {
     "name": "wiki_delete",
-    "description": "Delete a Markdown note that no other note links to.",
+    "description": "Delete a Markdown note that no other note links or relates to.",
     "inputSchema": {
       "type": "object",
       "additionalProperties": false,
@@ -159,7 +159,7 @@ const TOOLS = [
   },
   {
     "name": "wiki_rename",
-    "description": "Atomically rename a Markdown note that no other note links to.",
+    "description": "Atomically rename a Markdown note that no other note links or relates to.",
     "inputSchema": {
       "type": "object",
       "additionalProperties": false,

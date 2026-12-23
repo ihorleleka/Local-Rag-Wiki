@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import fnmatch
 import hashlib
+import os
 import re
 import subprocess
 from dataclasses import dataclass
@@ -118,17 +119,68 @@ def declared_evidence_report(items: list[str], max_anchors: int = 12) -> Evidenc
 
 HEAD_READ_TIMEOUT_SECONDS = 10
 GIT_TIMEOUT_SECONDS = 60
+# Far above any commit id or usual branch name, far below what a process argument may hold.
+MAX_COMMIT_LENGTH = 256
+# git runs here on a repository whose own config may name programs to start.
+# `status` and `ls-files` start core.fsmonitor; a `status` that rewrites the index
+# starts the post-index-change hook. Filters are listed and blanked per inspector.
+_GIT_OPTIONS = ("--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null")
+# A missing object in a partial clone would be fetched through a configured transport.
+_GIT_ENVIRONMENT = {"GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": "none"}
+_FILTER_OVERRIDES = {"clean": "", "smudge": "", "process": "", "required": "false"}
+
+
+def _run_git(
+    repository_root: Path,
+    *args: str,
+    timeout: int,
+    config: tuple[tuple[str, str], ...] = (),
+    stdin: str = "",
+) -> subprocess.CompletedProcess[str]:
+    """Run git without starting anything the repository configures.
+
+    GIT_DIR and GIT_WORK_TREE from the environment apply, so a worktree whose
+    `.git` file points outside the container stays readable.
+    """
+    environment = {**os.environ, **_GIT_ENVIRONMENT}
+    if config:
+        # Not `-c`: it splits at the first "=", which a filter name may contain.
+        first = int(environment.get("GIT_CONFIG_COUNT") or 0)
+        environment["GIT_CONFIG_COUNT"] = str(first + len(config))
+        for number, (key, value) in enumerate(config, start=first):
+            environment[f"GIT_CONFIG_KEY_{number}"] = key
+            environment[f"GIT_CONFIG_VALUE_{number}"] = value
+    return subprocess.run(
+        ["git", *_GIT_OPTIONS, "-C", str(repository_root), *args],
+        check=False,
+        capture_output=True,
+        input=stdin,
+        text=True,
+        encoding="utf-8",
+        # File names are bytes to git; one odd name must not fail the whole call.
+        errors="surrogateescape",
+        env=environment,
+        timeout=timeout,
+    )
+
+
+def has_git_data(repository_root: Path) -> bool:
+    """Whether git data is meant to be here, readable or not (a broken worktree pointer counts)."""
+    if os.environ.get("GIT_DIR"):
+        return True
+    root = Path(os.path.abspath(repository_root))
+    return any(os.path.lexists(folder / ".git") for folder in (root, *root.parents))
 
 
 def read_head_commit(repository_root: Path) -> str | None:
     """HEAD's sha with one `git rev-parse`; None outside a git checkout, without git, or if git hangs."""
     try:
-        result = subprocess.run(
-            ["git", "-C", str(repository_root), "rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
-            check=False,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
+        result = _run_git(
+            repository_root,
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "HEAD^{commit}",
             timeout=HEAD_READ_TIMEOUT_SECONDS,
         )
     except (OSError, subprocess.TimeoutExpired):
@@ -143,28 +195,29 @@ class EvidenceInspector:
         repository_root: Path,
         max_anchors: int = 12,
         wiki_root: Path | None = None,
+        diff_cache: dict[tuple[str, str], dict[str, str]] | None = None,
     ) -> None:
         self.repository_root = repository_root.resolve()
         self.wiki_root = wiki_root.resolve() if wiki_root else None
         self.max_anchors = max_anchors
         self._git_timed_out = False
+        self._git_config: tuple[tuple[str, str], ...] = ()
+        # Tracked files that git reports as changed and that have a `filter` attribute.
+        self._filtered: set[str] = set()
         self._tracked = self._tracked_blobs()
         self._dirty = self._dirty_paths()
-        self._diff_cache: dict[str, dict[str, str] | None] = {}
+        self._diffs: dict[str, dict[str, str] | None] = {}
+        # Shared between passes: {(full commit, HEAD): changed paths}.
+        self._diff_cache = diff_cache if diff_cache is not None else {}
         self._head: tuple[str | None] | None = None
         self._resolved: dict[str, str | None] = {}
 
-    def _git(self, *args: str) -> subprocess.CompletedProcess[str]:
+    def _git(self, *args: str, stdin: str = "") -> subprocess.CompletedProcess[str]:
         if self._git_timed_out:
             return subprocess.CompletedProcess(["git", *args], 124, "", "git timed out earlier")
         try:
-            result = subprocess.run(
-                ["git", "-C", str(self.repository_root), *args],
-                check=False,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                timeout=GIT_TIMEOUT_SECONDS,
+            result = _run_git(
+                self.repository_root, *args, timeout=GIT_TIMEOUT_SECONDS, config=self._git_config, stdin=stdin
             )
             if result.returncode != 0 and self._is_line_ending_warning_only(result.stderr):
                 return subprocess.CompletedProcess(
@@ -203,16 +256,56 @@ class EvidenceInspector:
                 tracked[match.group(2).replace("\\", "/")] = match.group(1)
         return tracked
 
-    def _dirty_paths(self) -> set[str]:
-        result = self._git("status", "--porcelain=v1", "--untracked-files=all")
+    def _disable_filters(self) -> bool:
+        """Blank every configured filter, which `status` runs on files it re-reads."""
+        listed = self._git("config", "--list", "--name-only", "-z")
+        if listed.returncode != 0:
+            return False
+        names = {
+            name.rpartition(".")[0]
+            for name in listed.stdout.split("\0")
+            if name.startswith("filter.") and name.rpartition(".")[2] in _FILTER_OVERRIDES
+        }
+        self._git_config = tuple(
+            (f"{name}.{key}", value)
+            for name in sorted(names)
+            for key, value in _FILTER_OVERRIDES.items()
+        )
+        return True
+
+    def _with_filter(self, paths: list[str]) -> set[str]:
+        """Which paths have a `filter` attribute; reading attributes starts no filter."""
+        if not paths:
+            return set()
+        result = self._git("check-attr", "-z", "--stdin", "filter", stdin="\0".join(paths) + "\0")
         if result.returncode != 0:
             return set()
-        dirty: set[str] = set()
+        fields = result.stdout.split("\0")
+        return {
+            path
+            for path, value in zip(fields[::3], fields[2::3])
+            if value not in ("unspecified", "unset", "set")
+        }
+
+    def _dirty_paths(self) -> set[str]:
+        if not self._disable_filters():
+            return set()
+        # Looking inside a submodule would read that repository's config as well.
+        result = self._git(
+            "status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=dirty"
+        )
+        if result.returncode != 0:
+            return set()
+        states: dict[str, str] = {}
         for line in result.stdout.splitlines():
             if len(line) >= 4:
                 value = line[3:].split(" -> ")[-1].strip('"').replace("\\", "/")
-                dirty.add(value)
-        return dirty
+                states[value] = line[:2]
+        # git stores what the filter makes of a file (git-lfs: a small pointer), so
+        # without running it every such file looks modified once its timestamp moves.
+        # Those count by what is staged or committed, which needs no filter.
+        self._filtered = self._with_filter([path for path, state in states.items() if state != "??"])
+        return {path for path, state in states.items() if state != " M" or path not in self._filtered}
 
     @staticmethod
     def _safe_target(value: str) -> tuple[str, str]:
@@ -282,7 +375,9 @@ class EvidenceInspector:
     def _file_identity(self, rel: str) -> str:
         identity = self._tracked.get(rel)
         full = self.repository_root / Path(*PurePosixPath(rel).parts)
-        if full.is_file() and (identity is None or rel in self._dirty):
+        if full.is_file() and (
+            identity is None or (rel in self._dirty and rel not in self._filtered)
+        ):
             try:
                 identity = self._git_blob_id(full.read_bytes())
             except OSError:
@@ -300,7 +395,7 @@ class EvidenceInspector:
             entries = sorted(files)
         else:
             entries = [f"{rel}:{self._file_identity(rel)}" for rel in sorted(files)]
-        return hashlib.sha256("\n".join(entries).encode("utf-8")).hexdigest() if entries else ""
+        return hashlib.sha256("\n".join(entries).encode("utf-8", "surrogatepass")).hexdigest() if entries else ""
 
     def _matching_files(self, kind: str, target: str) -> tuple[list[str], bool]:
         full = self.repository_root / Path(*PurePosixPath(target).parts)
@@ -400,7 +495,14 @@ class EvidenceInspector:
 
     def _resolve_uncached(self, commit: str) -> str | None:
         commit = commit.strip()
-        if not commit or commit.startswith("-"):
+        # Whatever a note holds arrives here; a control character or an oversized
+        # argument would fail the process call instead of naming no commit.
+        if (
+            not commit
+            or commit.startswith("-")
+            or len(commit) > MAX_COMMIT_LENGTH
+            or not commit.isprintable()
+        ):
             return None
         result = self._git("rev-parse", "--verify", "--quiet", f"{commit}^{{commit}}")
         sha = result.stdout.strip()
@@ -408,17 +510,29 @@ class EvidenceInspector:
 
     def changed_paths_since(self, commit: str) -> dict[str, str] | None:
         """`{path: status letter}` between `commit` and HEAD; one git diff per resolved commit."""
+        head = self.head_commit()
+        # A full commit id that was diffed before needs no lookup either.
+        cached = self._diff_cache.get((commit, head or ""))
+        if cached is not None:
+            return cached
         resolved = self.resolve_commit(commit)
-        if resolved is None:
+        if resolved is None or head is None:
             return None
-        if resolved not in self._diff_cache:
-            self._diff_cache[resolved] = self._diff_name_status(resolved)
-        return self._diff_cache[resolved]
+        if resolved not in self._diffs:
+            changed = self._diff_cache.get((resolved, head))
+            if changed is None:
+                changed = self._diff_name_status(resolved, head)
+                if changed is not None:
+                    for key in [key for key in list(self._diff_cache) if key[1] != head]:
+                        self._diff_cache.pop(key, None)
+                    self._diff_cache[(resolved, head)] = changed
+            self._diffs[resolved] = changed
+        return self._diffs[resolved]
 
-    def _diff_name_status(self, resolved: str) -> dict[str, str] | None:
-        if self.head_commit() is None:
-            return None
-        result = self._git("diff", "--name-status", "--no-renames", "-z", resolved, "HEAD")
+    def _diff_name_status(self, resolved: str, head: str) -> dict[str, str] | None:
+        result = self._git(
+            "diff", "--no-ext-diff", "--no-textconv", "--name-status", "--no-renames", "-z", resolved, head
+        )
         if result.returncode != 0:
             return None
         fields = result.stdout.split("\0")

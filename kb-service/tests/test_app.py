@@ -8,26 +8,32 @@ embedding model. Tools and resources are exercised with the in-memory
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
+import http.client
 import importlib
 import json
+import os
 import sys
 import threading
 import time
 import types
 import unittest
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from threading import Lock
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
+import uvicorn  # noqa: E402
 from fastmcp import Client  # noqa: E402
 from fastmcp.exceptions import ToolError  # noqa: E402
+from mcp import MCPError  # noqa: E402
 
 
 @dataclass
@@ -36,6 +42,18 @@ class DummySearchResult:
     chunk_id: str
     score: float
     context: str
+
+
+# What a result says when nothing is known about its note: never "verified".
+UNKNOWN_TRUST = {
+    "status": None,
+    "last_verified": None,
+    "schema_health": None,
+    "freshness_state": None,
+    "evidence_state": None,
+    "verification_required": True,
+    "verification_reasons": [],
+}
 
 
 async def poll_until(condition, timeout=5.0):
@@ -427,6 +445,47 @@ class ResourceTests(AppTestCase):
 
         self.assertIn("not allowed", self.run_with_client(app, body, lifespan=False))
 
+    def test_a_missing_note_is_an_invalid_params_error_without_a_server_path(self) -> None:
+        app = self.create_app()
+        index = DummyKnowledgeIndex.last_instance
+
+        def read_doc(path):
+            raise FileNotFoundError(2, "No such file or directory", f"/data/wiki/{path}")
+
+        async def body(client):
+            listed = "wiki://notes/wiki/page.md"  # served by the listing provider
+            await client.list_resources()
+            index.read_doc = read_doc
+            errors = {}
+            for uri in (listed, "wiki://notes/a%20b/gone.md"):
+                with self.assertRaises(MCPError) as raised:
+                    await client.read_resource(uri)
+                errors[uri] = raised.exception.error
+            return errors
+
+        for uri, error in self.run_with_client(app, body, lifespan=False).items():
+            with self.subTest(uri=uri):
+                self.assertEqual(error.code, -32602)
+                self.assertEqual(error.message, f"Resource not found: {uri!r}")
+                self.assertEqual(error.data, {"uri": uri})
+
+    def test_a_uri_that_can_name_no_note_is_an_invalid_params_error(self) -> None:
+        app = self.create_app()
+
+        async def body(client):
+            with self.assertRaises(MCPError) as raised:
+                await client.read_resource("wiki://notes/trust")
+            missing = raised.exception.error
+            DummyKnowledgeIndex.last_instance.read_doc = lambda path: b"\xff".decode("utf-8")
+            with self.assertRaises(MCPError) as raised:
+                await client.read_resource("wiki://notes/binary.md")
+            return missing, raised.exception.error
+
+        missing, unreadable = self.run_with_client(app, body, lifespan=False)
+        self.assertEqual((missing.code, missing.data), (-32602, {"uri": "wiki://notes/trust"}))
+        self.assertIn("Resource not found: 'wiki://notes/trust'", missing.message)
+        self.assertEqual(unreadable.code, -32603, "the note exists, so it is not a bad request")
+
     def test_tree_and_schema_resources_are_json(self) -> None:
         app = self.create_app()
 
@@ -510,9 +569,59 @@ class ToolTests(AppTestCase):
                 "chunk_id": "0",
                 "relevance_score": 0.91,
                 "context": "result context",
+                "trust": UNKNOWN_TRUST,
             }],
         )
         self.assertEqual(result["diagnostics"], {"miss": False, "minimum_relevance": 0.35})
+
+    def test_chunk_results_carry_the_trust_of_their_note(self) -> None:
+        app = self.create_app()
+        dummy = DummyKnowledgeIndex.last_instance
+        verified = {
+            "status": "active",
+            "last_verified": "2026-11-12",
+            "schema_health": "complete",
+            "freshness_state": "current",
+            "evidence_state": "present",
+            "verification_required": False,
+        }
+        packets = {
+            "verified.md": verified,
+            "pending.md": {**verified, "status": "pending"},
+            "old.md": {**verified, "status": "deprecated"},
+            "queued.md": verified,
+        }
+        dummy.queue = {"queue": [{"path": "queued.md", "reasons": ["evidence_changed"]}], "counts": {}}
+        dummy.search_results = []
+        for path, packet in packets.items():
+            chunk = DummySearchResult(path, "0", 0.9, "text")
+            chunk.canonical_packet = packet
+            dummy.search_results += [chunk, packet_result(path, packet)]
+
+        abstract = self.call(app, "wiki_search", query="q", depth="abstract")["results"]
+        full = self.call(app, "wiki_search", query="q", depth="packet")["results"]
+
+        for number, path in enumerate(packets):
+            chunk, packet = abstract[2 * number], abstract[2 * number + 1]
+            self.assertEqual((chunk["record_type"], chunk["source"]), ("chunk", path))
+            self.assertEqual(chunk["trust"], packet["trust"])
+            self.assertEqual(full[2 * number]["trust"], packet["trust"])
+        trust = {item["source"]: item["trust"] for item in abstract}
+        self.assertEqual(trust["verified.md"], {**verified, "verification_reasons": []})
+        self.assertEqual(trust["pending.md"]["status"], "pending")
+        self.assertTrue(trust["pending.md"]["verification_required"])
+        self.assertEqual(trust["old.md"]["status"], "deprecated")
+        self.assertEqual(trust["queued.md"]["verification_reasons"], ["evidence_changed"])
+        self.assertTrue(trust["queued.md"]["verification_required"])
+
+    def test_a_chunk_without_a_packet_still_reports_its_status(self) -> None:
+        app = self.create_app()
+        chunk = DummySearchResult("wiki/page.md", "0", 0.9, "text")
+        chunk.metadata = {"note_status": "pending"}
+        DummyKnowledgeIndex.last_instance.search_results = [chunk]
+        for depth in ("abstract", "packet"):
+            item = self.call(app, "wiki_search", query="q", depth=depth)["results"][0]
+            self.assertEqual(item["trust"], {**UNKNOWN_TRUST, "status": "pending"})
 
     def test_search_relations_opt_in(self) -> None:
         app = self.create_app()
@@ -554,6 +663,97 @@ class ToolTests(AppTestCase):
         self.assertEqual(result["results"], [])
         self.assertTrue(result["diagnostics"]["miss"])
         self.assertIn("knowledge gap", result["diagnostics"]["message"])
+
+    def test_search_during_the_first_index_says_to_retry(self) -> None:
+        class SlowIndex(DummyKnowledgeIndex):
+            release = threading.Event()
+
+            def reindex(self, *, cancel_event=None, progress_callback=None):
+                self.release.wait(5)
+                return super().reindex()
+
+        app = self.create_app(SlowIndex)
+
+        async def body(client):
+            async def search():
+                return (await client.call_tool("wiki_search", {"query": "q"})).structured_content["diagnostics"]
+
+            index = DummyKnowledgeIndex.last_instance
+            found = await search()
+            self.assertIs(found["indexing"], True, "partial results are flagged too")
+            self.assertNotIn("message", found)
+            index.search_results = []
+            miss = await search()
+            self.assertIs(miss["indexing"], True)
+            self.assertIn("retry", miss["message"])
+            self.assertNotIn("knowledge gap", miss["message"])
+            index.release.set()
+            self.assertTrue(await poll_until(lambda: app.state.coordinator.first_pass_done))
+            done = await search()
+            self.assertNotIn("indexing", done)
+            self.assertIn("knowledge gap", done["message"])
+
+        self.run_with_client(app, body)
+
+    def test_search_scope_that_matches_no_note_says_so(self) -> None:
+        app = self.create_app()
+        index = DummyKnowledgeIndex.last_instance
+        index.search_results = []
+        miss = self.call(app, "wiki_search", query="q", path_prefix="components")["diagnostics"]
+        self.assertIn("knowledge gap", miss["message"], "the folder exists, so this is a real miss")
+
+        index.tree = lambda path_prefix=None, max_depth=None: {"path": path_prefix, "total_notes": 0}
+        miss = self.call(app, "wiki_search", query="q", path_prefix="wiki/components")["diagnostics"]
+        self.assertTrue(miss["miss"])
+        self.assertEqual(miss["path_prefix"], "wiki/components")
+        self.assertIn("path_prefix 'wiki/components' matches no wiki note", miss["message"])
+        self.assertNotIn("knowledge gap", miss["message"])
+
+    def test_search_scope_with_only_broken_notes_says_why(self) -> None:
+        app = self.create_app()
+        index = DummyKnowledgeIndex.last_instance
+        index.search_results = []
+        # Like the real index, which cleans the prefix and lists only indexed notes.
+        index.tree = lambda path_prefix=None, max_depth=None: {
+            "path": path_prefix.strip("/"), "total_notes": 0
+        }
+        app.state.coordinator.invalid_notes = {
+            "rules/bad.md": "invalid frontmatter: line 2: oops",
+            "rules-old/other.md": "not UTF-8",
+        }
+        for prefix in ("rules/bad.md", "rules", "/rules/"):
+            with self.subTest(prefix=prefix):
+                message = self.call(app, "wiki_search", query="q", path_prefix=prefix)["diagnostics"]["message"]
+                self.assertIn("rules/bad.md (invalid frontmatter: line 2: oops)", message)
+                self.assertIn("cannot be indexed", message)
+                self.assertNotIn("matches no wiki note", message)
+                self.assertNotIn("other.md", message)
+        message = self.call(app, "wiki_search", query="q", path_prefix="rule")["diagnostics"]["message"]
+        self.assertIn("matches no wiki note", message)
+
+        app.state.coordinator.invalid_notes = {f"rules/{n}.md": "broken" for n in range(9)}
+        message = self.call(app, "wiki_search", query="q", path_prefix="rules")["diagnostics"]["message"]
+        self.assertEqual(message.count("(broken)"), 3)
+        self.assertIn("and 6 more", message)
+
+    def test_both_depths_agree_on_verification_required(self) -> None:
+        app = self.create_app()
+        base = {"summary": "S", "status": "active", "verification_required": False}
+        cases = [
+            base,
+            {**base, "status": "deprecated"},
+            {**base, "status": "superseded"},
+            {**base, "status": "pending"},
+            {**base, "needs_verification": True},
+        ]
+        for packet in cases:
+            with self.subTest(packet=packet):
+                DummyKnowledgeIndex.last_instance.search_results = [packet_result("n.md", packet)]
+                abstract = self.call(app, "wiki_search", query="q", depth="abstract")["results"][0]
+                full = self.call(app, "wiki_search", query="q", depth="packet")["results"][0]
+                self.assertIs(
+                    full["packet"]["verification_required"], abstract["trust"]["verification_required"]
+                )
 
     def test_search_forwards_path_prefix_scope(self) -> None:
         app = self.create_app()
@@ -692,6 +892,55 @@ class ToolTests(AppTestCase):
 
         self.run_with_client(app, body)
 
+    def test_writes_warn_when_the_saved_frontmatter_does_not_parse(self) -> None:
+        app = self.create_app()
+        index = DummyKnowledgeIndex.last_instance
+        broken = {
+            "---\ntitle: Payments: retry\n---\n# X": "line 2: mapping values are not allowed",
+            "\ufeff---\nkind: rule\nowner: @team\n---\n# X": "line 3: found character",
+            "---\nlast_verified: 2026-13-45\n---\n# X": "month must be in 1..12",
+            "---\n404: x\n---\n# X": "keywords must be strings",
+        }
+        for content, problem in broken.items():
+            with self.subTest(content=content):
+                result = self.call(app, "wiki_write", path="n.md", content=content)
+                self.assertEqual((result["status"], index.docs["n.md"]), ("ok", content))
+                self.assertIn(problem, result["warning"])
+                self.assertIn("frontmatter", result["warning"])
+
+        for content in ("# No frontmatter", "---\ntitle: ok\n---\n# X", ""):
+            with self.subTest(content=content):
+                self.assertNotIn("warning", self.call(app, "wiki_write", path="n.md", content=content))
+
+        index.docs["n.md"] = "---\ntitle: Payments\n---\n# X"
+        edited = self.call(app, "wiki_edit", path="n.md", old_text="Payments", new_text="Payments: retry")
+        self.assertEqual(edited["status"], "ok")
+        self.assertIn("line 2", edited["warning"])
+        fixed = self.call(app, "wiki_edit", path="n.md", old_text="Payments: retry", new_text="Payments")
+        self.assertNotIn("warning", fixed)
+
+    def test_verify_conflicts_explain_their_reason(self) -> None:
+        app = self.create_app()
+        index = DummyKnowledgeIndex.last_instance
+
+        def verify(outcome):
+            index.verify_doc = lambda path, result, scope: dict(outcome)
+            return self.call(app, "wiki_verify", path="n.md", result="confirmed", scope="s")
+
+        for reason, words in {
+            "invalid_frontmatter": "fix it with wiki_edit",
+            "git_head_unreadable": "Git",
+            "something_new": "something new",
+        }.items():
+            with self.subTest(reason=reason):
+                outcome = {"status": "conflict", "reason": reason, "path": "n.md"}
+                result = verify(outcome)
+                self.assertIn(words, result.pop("message"))
+                self.assertEqual(result, outcome)
+        explained = {"status": "conflict", "reason": "x", "path": "n.md", "message": "from the index"}
+        self.assertEqual(verify(explained), explained)
+        self.assertNotIn("message", verify({"status": "ok", "path": "n.md"}))
+
     def test_write_returns_while_a_slow_reindex_is_running(self) -> None:
         app = self.create_app()
         index = DummyKnowledgeIndex.last_instance
@@ -737,6 +986,8 @@ class ToolTests(AppTestCase):
             second = (await client.call_tool("wiki_schema_report", {})).structured_content
             self.assertTrue(first["audit"]["stale"])
             self.assertEqual(first["files"], [])
+            self.assertIn("No schema audit has finished yet", first["message"])
+            self.assertIn("No schema audit has finished yet", second["message"])
             self.assertEqual(second["audit"]["generation"], 1)
             self.assertTrue(await asyncio.to_thread(started.wait, 0.5))
             self.assertEqual(SlowSchemaIndex.schema_report_calls, 1)
@@ -745,6 +996,55 @@ class ToolTests(AppTestCase):
             refreshed = (await client.call_tool("wiki_schema_report", {})).structured_content
             self.assertEqual(refreshed["schema_version"], 4)
             self.assertFalse(refreshed["audit"]["stale"])
+            self.assertNotIn("message", refreshed)
+
+        self.run_with_client(app, body)
+
+    def test_a_failed_first_schema_audit_says_so(self) -> None:
+        class BrokenSchemaIndex(DummyKnowledgeIndex):
+            def schema_report(self):
+                raise RuntimeError("disk gone")
+
+        app = self.create_app(BrokenSchemaIndex)
+
+        async def body(client):
+            await client.call_tool("wiki_schema_report", {})
+            audit = app.state.audit_coordinator
+            self.assertTrue(await poll_until(lambda: audit.snapshot()["audit"]["status"] == "error"))
+            report = audit.snapshot()
+            self.assertIn("No schema audit has finished yet", report["message"])
+            self.assertEqual(report["audit"]["last_error"], "disk gone")
+
+        with self.assertLogs("kb_service.app", level="ERROR"):
+            self.run_with_client(app, body)
+
+    def test_audit_is_stale_while_a_refresh_serves_old_findings(self) -> None:
+        class HeldSchemaIndex(DummyKnowledgeIndex):
+            audits = 0
+            release = threading.Event()
+
+            def schema_report(self):
+                HeldSchemaIndex.audits += 1
+                if HeldSchemaIndex.audits > 1:
+                    self.release.wait(5)
+                return {**super().schema_report(), "total_files": HeldSchemaIndex.audits}
+
+        app = self.create_app(HeldSchemaIndex)
+
+        async def body(client):
+            audit = app.state.audit_coordinator
+            self.assertTrue(await poll_until(lambda: app.state.coordinator.first_pass_done))
+            await client.call_tool("wiki_schema_report", {})
+            self.assertTrue(await poll_until(lambda: not audit.snapshot()["audit"]["stale"]))
+            audit.mark_stale()
+            await client.call_tool("wiki_schema_report", {})
+            self.assertTrue(await poll_until(lambda: HeldSchemaIndex.audits == 2))
+            old = (await client.call_tool("wiki_schema_report", {})).structured_content
+            self.assertEqual((old["total_files"], old["audit"]["status"]), (1, "running"))
+            self.assertTrue(old["audit"]["stale"])
+            HeldSchemaIndex.release.set()
+            self.assertTrue(await poll_until(lambda: not audit.snapshot()["audit"]["stale"]))
+            self.assertEqual(audit.snapshot()["total_files"], 2)
 
         self.run_with_client(app, body)
 
@@ -967,6 +1267,191 @@ class HealthTests(AppTestCase):
         self.assertEqual(result["mcp_tool_contract_version"], 11)
 
 
+    def test_health_adds_the_incomplete_flag_and_invalid_notes(self) -> None:
+        release = threading.Event()
+
+        class OneBadNoteIndex(DummyKnowledgeIndex):
+            def reindex(self, *, cancel_event=None, progress_callback=None):
+                release.wait(5)
+                return super().reindex()
+
+            def invalid_notes(self):
+                return {"bad.md": "frontmatter is not valid YAML"}
+
+        async def body(client):
+            starting = await route(app, "/health")()
+            self.assertEqual(starting["invalid_notes"], 0)
+            self.assertTrue(starting["index_incomplete"])
+            release.set()
+            coordinator = app.state.coordinator
+            self.assertTrue(await poll_until(lambda: coordinator.snapshot()["last_success_utc"]))
+            result = await route(app, "/health")()
+            self.assertEqual((result["status"], result["service"], result["mcp"]), ("ok", "ready", "running"))
+            self.assertEqual(result["invalid_notes"], 1)
+            self.assertNotIn("bad.md", json.dumps(result), "any host may read /health")
+            self.assertTrue(result["index_incomplete"])
+            report = (await client.call_tool("wiki_schema_report", {})).structured_content
+            self.assertEqual(report["index"]["invalid_notes"], {"bad.md": "frontmatter is not valid YAML"})
+
+        app = self.create_app(OneBadNoteIndex)
+        self.run_with_client(app, body)
+
+    def test_health_of_an_index_without_invalid_note_reports_is_complete(self) -> None:
+        app = self.create_app()
+
+        async def body(client):
+            coordinator = app.state.coordinator
+            self.assertTrue(await poll_until(lambda: coordinator.snapshot()["last_success_utc"]))
+            result = await route(app, "/health")()
+            self.assertEqual((result["invalid_notes"], result["index_incomplete"]), (0, False))
+
+        self.run_with_client(app, body)
+
+
+class HostGuardTests(AppTestCase):
+    """DNS rebinding: a web page may resolve its own name to this service."""
+
+    INITIALIZE = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "test", "version": "0"},
+        },
+    }
+
+    @contextmanager
+    def served(self, allowed_hosts=None):
+        """Serve the app over real HTTP; yields ``request(method, path, host, origin)``."""
+        environment = {} if allowed_hosts is None else {"KB_ALLOWED_HOSTS": allowed_hosts}
+        with patch.dict(os.environ, environment):
+            if allowed_hosts is None:
+                os.environ.pop("KB_ALLOWED_HOSTS", None)
+            app = self.create_app()
+        server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=0, log_level="error"))
+        thread = threading.Thread(target=server.run, daemon=True)
+        thread.start()
+        deadline = time.monotonic() + 10
+        while not server.started and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertTrue(server.started, "the test server never started")
+        port = server.servers[0].sockets[0].getsockname()[1]
+
+        def exchange(method, path, host, origin=None, message=self.INITIALIZE, session=None):
+            """One request without following redirects; returns status, session id and body."""
+            connection = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+            try:
+                connection.putrequest(method, path, skip_host=True)
+                connection.putheader("Host", host)
+                if origin:
+                    connection.putheader("Origin", origin)
+                if session:
+                    connection.putheader("mcp-session-id", session)
+                body = json.dumps(message).encode() if method == "POST" else b""
+                connection.putheader("Accept", "application/json, text/event-stream")
+                connection.putheader("Content-Type", "application/json")
+                connection.putheader("Content-Length", str(len(body)))
+                connection.endheaders(body)
+                response = connection.getresponse()
+                # A GET stream stays open, so only its headers can be read.
+                text = "" if method == "GET" else response.read().decode()
+                return response.status, response.getheader("mcp-session-id"), text
+            finally:
+                connection.close()
+
+        self.exchange = exchange
+        try:
+            yield lambda *args: exchange(*args)[0]
+        finally:
+            server.should_exit = True
+            thread.join(10)
+
+    PROTECTED = (("POST", "/mcp/"), ("POST", "/mcp"), ("GET", "/changes"))
+
+    def test_the_path_without_a_slash_serves_whole_sessions(self) -> None:
+        list_tools = {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}
+
+        def session_statuses(path):
+            host = "127.0.0.1:18741"
+            status, session, _ = self.exchange("POST", path, host)
+            self.assertTrue(session, f"{path} answered {status} without a session")
+            listed, _, body = self.exchange("POST", path, host, message=list_tools, session=session)
+            self.assertIn("wiki_search", body, "the request body arrived")
+            return [
+                status,
+                listed,
+                self.exchange("GET", path, host)[0],  # no session
+                self.exchange("GET", path, host, session=session)[0],
+                self.exchange("DELETE", path, host, session=session)[0],
+                self.exchange("POST", path, host, message=list_tools, session=session)[0],  # ended
+            ]
+
+        with self.served():
+            canonical = session_statuses("/mcp/")
+            self.assertEqual(canonical, [200, 200, 400, 200, 200, 404])
+            self.assertEqual(session_statuses("/mcp"), canonical)
+            for method in ("GET", "DELETE"):
+                self.assertEqual(self.exchange(method, "/mcp", "evil.example")[0], 421)
+                self.assertEqual(self.exchange(method, "/mcp", "localhost", "http://evil.example")[0], 403)
+
+    def test_foreign_hosts_and_origins_are_refused(self) -> None:
+        with self.served() as request:
+            for method, path in self.PROTECTED:
+                with self.subTest(path=path):
+                    for host in ("evil.example", "evil.example:18741", "localhost.evil.example", "192.168.1.20:1111"):
+                        self.assertEqual(request(method, path, host), 421, host)
+                    self.assertEqual(
+                        request(method, path, "evil.example:1", "http://evil.example:1"), 421
+                    )
+                    self.assertEqual(
+                        request(method, path, "127.0.0.1:18741", "http://evil.example"), 403
+                    )
+                    self.assertEqual(request(method, path, "127.0.0.1:18741", "null"), 403)
+
+    def test_loopback_names_work_on_any_port(self) -> None:
+        with self.served() as request:
+            for method, path in self.PROTECTED:
+                for host in ("127.0.0.1:18741", "localhost:4172", "[::1]:9", "localhost", "127.0.0.1"):
+                    with self.subTest(path=path, host=host):
+                        self.assertEqual(request(method, path, host), 200)
+                        self.assertEqual(request(method, path, host, f"http://{host}"), 200)
+
+    def test_probes_answer_any_host(self) -> None:
+        with self.served() as request:
+            for path in ("/health", "/version"):
+                self.assertEqual(request("GET", path, "evil.example"), 200)
+
+    def test_configured_hosts_are_added_to_the_loopback_names(self) -> None:
+        with self.served(" wiki.lan , 192.168.1.20:8080,") as request:
+            for method, path in self.PROTECTED:
+                with self.subTest(path=path):
+                    for host in ("wiki.lan:8080", "WIKI.lan", "192.168.1.20:1111", "localhost:4172"):
+                        self.assertEqual(request(method, path, host), 200, host)
+                    self.assertEqual(request(method, path, "evil.example"), 421)
+                    self.assertEqual(request(method, path, "wiki.lan", "http://evil.example"), 403)
+
+    def test_allowed_hosts_that_can_never_match_are_refused_by_name(self) -> None:
+        for value in ("http://wiki.lan", "wiki lan", "a;b", "wiki.lan:http", "[::1", "w\u00eeki.lan", ".", "*.", "*.:8080"):
+            with self.subTest(value=value), patch.dict(os.environ, {"KB_ALLOWED_HOSTS": f"ok.lan,{value}"}):
+                with self.assertRaises(ValueError) as raised:
+                    self.create_app()
+                self.assertIn("KB_ALLOWED_HOSTS", str(raised.exception))
+                self.assertIn(repr(value), str(raised.exception))
+
+    def test_allowed_hosts_are_normalised(self) -> None:
+        value = "wiki.lan., nas.lan.:8080, *.example.com, my_box, 10.0.0.*, [fd00:0::1]:80, fd00::2, *"
+        with patch.dict(os.environ, {"KB_ALLOWED_HOSTS": value}):
+            self.assertEqual(
+                self.app_module.allowed_hosts(),
+                ["wiki.lan", "nas.lan", "*.example.com", "my_box", "10.0.0.*", "fd00::1", "fd00::2", "*"],
+            )
+        with self.served("wiki.lan.,[fd00:0::1]:80") as request:
+            self.assertEqual(request("POST", "/mcp/", "wiki.lan:8080"), 200)
+            self.assertEqual(request("POST", "/mcp/", "[fd00::1]:8080"), 200)
+
+
 class ChangeTests(AppTestCase):
     async def changes(self, app, since=None, epoch=None):
         kwargs = {} if since is None else {"since": since, "epoch": epoch}
@@ -1176,6 +1661,20 @@ class HeadWatchTests(AppTestCase):
 
         self.run_watched(0.01, body)
 
+    def test_head_move_makes_the_schema_audit_stale(self) -> None:
+        self.heads.append("a" * 40)
+
+        async def body(app, index):
+            audit = app.state.audit_coordinator
+            audit.schedule_refresh()
+            self.assertTrue(await self.wait_until(lambda: not audit.snapshot()["audit"]["stale"]))
+            self.heads.append("b" * 40)
+            self.assertTrue(await self.wait_until(lambda: index.reindex_calls >= 2))
+            await self.observe(reads=1)
+            self.assertTrue(audit.snapshot()["audit"]["stale"], "evidence was checked at the old commit")
+
+        self.run_watched(0.01, body)
+
     def test_head_read_at_startup_is_the_baseline(self) -> None:
         self.heads.append("a" * 40)
 
@@ -1183,6 +1682,20 @@ class HeadWatchTests(AppTestCase):
             # The first watcher read equals the startup read: no extra pass.
             await self.observe(reads=1)
             self.assertEqual(index.reindex_calls, 1)
+
+        self.run_watched(0.01, body)
+
+    def test_head_first_readable_after_the_start_requests_a_full_reindex(self) -> None:
+        # Git was too slow for the startup pass, which then judged no note's commit.
+        async def body(app, index):
+            await self.observe(reads=1)
+            self.assertEqual(index.reindex_calls, 1)
+            self.heads.append("a" * 40)
+            self.assertTrue(
+                await self.wait_until(lambda: index.reindex_calls >= 2), "the notes kept the state of no HEAD"
+            )
+            await self.observe()
+            self.assertEqual(index.reindex_calls, 2, "one pass is enough")
 
         self.run_watched(0.01, body)
 
@@ -1207,6 +1720,29 @@ class HeadWatchTests(AppTestCase):
 
         self.run_watched(0.01, body)
 
+    def test_a_failed_pass_after_a_head_move_is_retried(self) -> None:
+        self.heads.append("a" * 40)
+        self.app_module.RETRY_BASE_SECONDS = 0.02
+
+        async def body(app, index):
+            original = index.reindex
+            failures = []
+
+            def fail_once():
+                index.reindex = original
+                failures.append(1)
+                raise RuntimeError("embedding failed")
+
+            index.reindex = fail_once
+            self.heads.append("b" * 40)
+            self.assertTrue(
+                await self.wait_until(lambda: index.reindex_calls >= 2), "the new commit was dropped"
+            )
+            self.assertEqual(failures, [1])
+
+        with self.assertLogs("kb_service.app", level="ERROR"):
+            self.run_watched(0.01, body)
+
     def test_disabled_watcher_reads_no_head(self) -> None:
         self.heads.append("a" * 40)
 
@@ -1218,6 +1754,125 @@ class HeadWatchTests(AppTestCase):
             self.assertEqual(index.reindex_calls, 1)
 
         self.run_watched(0, body)
+
+
+class StartupWatchTests(AppTestCase):
+    """Edits made outside the service while it starts must reach the index."""
+
+    def watched_app(self, index_class, **kwargs):
+        self.patch(self.app_module, "read_head_commit", lambda root: None)
+        self.patch(
+            self.app_module.Settings,
+            "load",
+            staticmethod(lambda: settings(watch_interval_seconds=0.01)),
+        )
+        return self.create_app(index_class, **kwargs)
+
+    def make_index_class(self):
+        class StartingIndex(DummyKnowledgeIndex):
+            started = threading.Event()
+            release = threading.Event()
+            files = {"a.md": 1, "b.md": 1}
+            targeted: list[set[str]] = []
+
+            def wiki_signature(self):
+                return {path: [stamp, 1] for path, stamp in self.files.items()}
+
+            def reindex(self, *, cancel_event=None, progress_callback=None):
+                self.started.set()
+                self.release.wait(5)
+                return super().reindex()
+
+            def reindex_paths(self, paths, *, cancel_event=None, progress_callback=None):
+                self.targeted.append(set(paths))
+                return {"changed": len(paths)}
+
+        return StartingIndex
+
+    def test_an_edit_during_the_startup_pass_is_indexed(self) -> None:
+        index_class = self.make_index_class()
+        app = self.watched_app(index_class)
+
+        async def main():
+            async with app.router.lifespan_context(app):
+                self.assertTrue(await asyncio.to_thread(index_class.started.wait, 5))
+                index_class.files["b.md"] = 2
+                index_class.release.set()
+                self.assertTrue(
+                    await poll_until(lambda: index_class.targeted), "the edit was never indexed"
+                )
+                await asyncio.sleep(0.05)
+                self.assertEqual(index_class.targeted, [{"b.md"}])
+
+        asyncio.run(main())
+
+    def test_an_edit_during_a_deferred_startup_pass_is_indexed(self) -> None:
+        index_class = self.make_index_class()
+        self.patch(self.app_module, "ensure_vector_store_is_safe", lambda settings: None)
+        app = self.watched_app(index_class, defer_index_build=True)
+
+        async def main():
+            async with app.router.lifespan_context(app):
+                self.assertTrue(await asyncio.to_thread(index_class.started.wait, 5))
+                index_class.files["b.md"] = 2
+                index_class.release.set()
+                self.assertTrue(
+                    await poll_until(lambda: index_class.targeted), "the edit was never indexed"
+                )
+                await asyncio.sleep(0.05)
+                self.assertEqual(index_class.targeted, [{"b.md"}])
+
+        asyncio.run(main())
+
+    def test_the_start_removes_staged_notes_a_killed_write_left(self) -> None:
+        index_class = self.make_index_class()
+        index_class.release.set()
+        for failure in (None, RuntimeError("unexpected")):
+            with self.subTest(failure=failure):
+                calls = []
+
+                def remove(root):
+                    calls.append((root, index_class.started.is_set()))
+                    if failure:
+                        raise failure
+                    return 2
+
+                index_class.started.clear()
+                self.patch(self.app_module, "remove_stale_staging_files", remove)
+                app = self.watched_app(index_class)
+
+                async def body(client):
+                    index = DummyKnowledgeIndex.last_instance
+                    self.assertTrue(await poll_until(lambda: index.reindex_calls == 1), "the start stopped")
+
+                level = "WARNING" if failure else "INFO"
+                with self.assertLogs("kb_service.app", level=level) as logs:
+                    self.run_with_client(app, body)
+                self.assertEqual(calls, [(self.app_module.Settings.load().wiki_root, False)])
+                self.assertIn("staged", " ".join(logs.output))
+
+    def test_a_write_before_the_startup_pass_does_not_run_ahead_of_it(self) -> None:
+        index_class = self.make_index_class()
+        index_class.release.set()
+        baseline = threading.Event()
+        original = index_class.wiki_signature
+
+        def held_signature(index):
+            baseline.wait(5)
+            return original(index)
+
+        index_class.wiki_signature = held_signature
+        app = self.watched_app(index_class)
+
+        async def body(client):
+            await client.call_tool("wiki_write", {"path": "a.md", "content": "# A"})
+            await asyncio.sleep(0.05)
+            self.assertEqual(index_class.targeted, [], "a targeted pass ran on an index never built")
+            baseline.set()
+            index = DummyKnowledgeIndex.last_instance
+            self.assertTrue(await poll_until(lambda: index.reindex_calls == 1))
+
+        self.run_with_client(app, body)
 
 
 class HelperTests(unittest.TestCase):
@@ -1412,6 +2067,193 @@ class IndexMutationCoordinatorTests(unittest.TestCase):
             self.assertEqual(recovered_state["last_error"], "")
 
         asyncio.run(run_test())
+
+    def run_flaky(self, body, *, errors=True):
+        """Run ``body(index, coordinator)`` with fast retries and an index that fails on demand."""
+
+        class FlakyIndex:
+            def __init__(self):
+                self.passes = []  # None for a full pass, else the paths
+                self.failing = set()  # paths; None fails full passes
+                self.invalid = {}
+                self.locked = set()  # paths of notes that cannot be read for now
+                self.unreadable = set()
+
+            def reindex(self, *, cancel_event=None, progress_callback=None):
+                return self.run(None)
+
+            def reindex_paths(self, paths, *, cancel_event=None, progress_callback=None):
+                return self.run(set(paths))
+
+            def run(self, paths):
+                self.passes.append(paths)
+                if None in self.failing if paths is None else paths & self.failing:
+                    raise RuntimeError("embedding failed")
+                self.unreadable = self.locked if paths is None else self.unreadable - paths | self.locked & paths
+                return {"changed": 1}
+
+            def invalid_notes(self):
+                return {**self.invalid, **dict.fromkeys(self.unreadable, "temporarily unreadable")}
+
+            def unreadable_notes(self):
+                return set(self.unreadable)
+
+        async def run_test():
+            index = FlakyIndex()
+            coordinator = self.app_module.IndexMutationCoordinator(index)
+            coordinator.start()
+            try:
+                await body(index, coordinator)
+            finally:
+                await coordinator.stop()
+
+        self.app_module.RETRY_BASE_SECONDS = 0.02
+        self.app_module.RETRY_MAX_SECONDS = 0.05
+        with self.assertLogs("kb_service.app", level="ERROR") if errors else contextlib.nullcontext():
+            asyncio.run(run_test())
+
+    def test_an_unreadable_note_is_retried_until_it_can_be_read(self) -> None:
+        async def body(index, coordinator):
+            index.locked = {"a.md"}
+            for paths in (None, {"a.md", "b.md"}):
+                index.passes.clear()
+                done = await coordinator.request_reindex("test", paths=paths)
+                self.assertEqual(done["status"], "ok", "the other notes were indexed")
+                self.assertTrue(await poll_until(lambda: len(index.passes) >= 5), "never retried")
+                self.assertEqual(index.passes[1:5], [{"a.md"}] * 4, "only the unreadable note")
+                state = coordinator.snapshot()
+                self.assertTrue(state["index_incomplete"])
+                self.assertIn("a.md", state["invalid_notes"])
+                # /health shows this text to any host, so it names no note.
+                self.assertEqual(state["retry_error"], "temporarily unreadable notes: 1")
+                self.assertEqual(state["consecutive_failures"], 0)
+            index.locked = set()
+            self.assertTrue(await poll_until(lambda: not coordinator.snapshot()["index_incomplete"]))
+            self.assertEqual(coordinator.snapshot()["retry_error"], "")
+            count = len(index.passes)
+            await asyncio.sleep(0.15)
+            self.assertEqual(len(index.passes), count, "retries stop once it is read")
+
+        self.run_flaky(body, errors=False)
+
+    def test_a_note_found_unreadable_by_a_pass_that_became_full_is_retried(self) -> None:
+        async def body(index, coordinator):
+            await coordinator.request_reindex("start")
+            run = index.run
+            # The edited note is evidence of another one, so the index reads every note.
+            index.run = lambda paths: {**run(None if paths == {"cited.md"} else paths), "mode": "full"}
+            index.locked = {"held.md"}
+            await coordinator.request_reindex("test", paths={"cited.md"})
+            index.locked = set()
+            self.assertTrue(
+                await poll_until(lambda: not coordinator.snapshot()["index_incomplete"]), "never retried"
+            )
+            self.assertIn({"held.md"}, index.passes)
+
+        self.run_flaky(body, errors=False)
+
+    def test_retries_of_an_unreadable_note_back_off_and_a_new_one_starts_afresh(self) -> None:
+        async def body(index, coordinator):
+            attempts = []
+            self.app_module.retry_delay = lambda attempt: attempts.append(attempt) or (0.01 if attempt < 4 else 5)
+            index.locked = {"a.md"}
+            await coordinator.request_reindex("startup")
+            self.assertTrue(await poll_until(lambda: len(attempts) == 4))
+            self.assertEqual(attempts, [1, 2, 3, 4])
+            await coordinator.request_reindex("wiki_edit", paths={"c.md"})
+            self.assertEqual(len(attempts), 4, "other work leaves the waiting retry alone")
+            index.locked = {"a.md", "b.md"}
+            await coordinator.request_reindex("watcher", paths={"b.md"})
+            self.assertEqual(attempts[4], 1, "b.md must not wait as long as a.md")
+
+        self.run_flaky(body, errors=False)
+
+    def test_failed_paths_are_retried_until_they_succeed(self) -> None:
+        async def body(index, coordinator):
+            await coordinator.request_reindex("startup")
+            index.failing = {"a.md"}
+            failed = await coordinator.request_reindex("watcher", paths={"a.md"})
+            self.assertEqual(failed["status"], "error")
+            self.assertTrue(await poll_until(lambda: len(index.passes) >= 5), "never retried")
+            state = coordinator.snapshot()
+            self.assertTrue(state["index_incomplete"])
+            # One path that keeps failing must not make the runner refuse the whole service.
+            self.assertEqual(state["consecutive_failures"], 1, "retries are not new failures")
+            self.assertEqual(self.app_module.health_status(state, True), ("ok", 200))
+            index.failing = set()
+            self.assertTrue(await poll_until(lambda: not coordinator.snapshot()["index_incomplete"]))
+            done = len(index.passes)
+            await asyncio.sleep(0.15)
+            self.assertEqual(len(index.passes), done, "retries stop after a success")
+            self.assertEqual(index.passes[1:], [{"a.md"}] * (done - 1))
+
+        self.run_flaky(body)
+
+    def test_a_failed_full_pass_is_retried_as_a_full_pass(self) -> None:
+        async def body(index, coordinator):
+            index.failing = {None}
+            await coordinator.request_reindex("startup")
+            index.failing = set()
+            self.assertTrue(await poll_until(lambda: not coordinator.snapshot()["index_incomplete"]))
+            self.assertEqual(index.passes, [None, None])
+
+        self.run_flaky(body)
+
+    def test_failed_work_neither_blocks_nor_is_hidden_by_other_work(self) -> None:
+        async def body(index, coordinator):
+            self.app_module.RETRY_BASE_SECONDS = self.app_module.RETRY_MAX_SECONDS = 0.5
+            await coordinator.request_reindex("startup")
+            self.assertFalse(coordinator.snapshot()["index_incomplete"])
+            index.failing = {"a.md"}
+            await coordinator.request_reindex("watcher", paths={"a.md"})
+            other = await coordinator.request_reindex("wiki_edit", paths={"b.md"})
+            self.assertEqual(other["status"], "ok")
+            state = coordinator.snapshot()
+            self.assertEqual(state["last_error"], "", "the last pass succeeded")
+            self.assertTrue(state["index_incomplete"])
+            self.assertEqual(state["retry_error"], "embedding failed")
+            index.failing = set()
+            self.assertTrue(await poll_until(lambda: not coordinator.snapshot()["index_incomplete"]))
+            self.assertEqual(coordinator.snapshot()["retry_error"], "")
+
+        self.run_flaky(body)
+
+    def test_a_successful_full_pass_covers_earlier_failures(self) -> None:
+        async def body(index, coordinator):
+            await coordinator.request_reindex("startup")
+            index.failing = {"a.md"}
+            await coordinator.request_reindex("watcher", paths={"a.md"})
+            await coordinator.request_reindex("head_moved")
+            self.assertFalse(coordinator.snapshot()["index_incomplete"])
+            done = len(index.passes)
+            await asyncio.sleep(0.15)
+            self.assertEqual(len(index.passes), done)
+
+        self.run_flaky(body)
+
+    def test_retry_delay_doubles_up_to_a_limit(self) -> None:
+        delays = [self.app_module.retry_delay(attempt) for attempt in range(1, 12)]
+        self.assertEqual(delays[:3], [5.0, 10.0, 20.0])
+        self.assertEqual(max(delays), 300.0)
+        self.assertEqual(self.app_module.retry_delay(100_000), 300.0)
+
+    def test_invalid_notes_mark_the_index_incomplete_without_a_failure(self) -> None:
+        async def body(index, coordinator):
+            index.invalid = {"bad.md": "mapping values are not allowed here"}
+            await coordinator.request_reindex("startup")
+            state = coordinator.snapshot()
+            self.assertEqual(state["invalid_notes"], index.invalid)
+            self.assertTrue(state["index_incomplete"])
+            self.assertEqual((state["consecutive_failures"], state["last_error"]), (0, ""))
+            self.assertEqual(self.app_module.health_status(state, True), ("ok", 200))
+            index.invalid = {}
+            await coordinator.request_reindex("fixed", paths={"bad.md"})
+            state = coordinator.snapshot()
+            self.assertEqual(state["invalid_notes"], {})
+            self.assertFalse(state["index_incomplete"])
+            self.app_module.LOGGER.error("satisfies assertLogs: nothing failed here")
+
+        self.run_flaky(body)
 
 
 if __name__ == "__main__":

@@ -3,20 +3,28 @@ import copy
 import hashlib
 import json
 import logging
+import os
+import re
 import threading
 import contextlib
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from importlib.metadata import PackageNotFoundError, version
+from ipaddress import IPv6Address
 from typing import Any, Callable, Literal
 from urllib.parse import quote
 
+import frontmatter
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 from fastmcp import FastMCP
 from fastmcp.resources import FunctionResource
+from fastmcp.server.http import HostOriginGuardMiddleware
 from fastmcp.server.providers import Provider
+from mcp import MCPError
+from mcp.types import INVALID_PARAMS
 
+from .atomic_io import remove_stale_staging_files
 from .change_log import NOTE_URI_PREFIX, ChangeLog, diff_note_hashes
 from .contract import INDEX_SCHEMA_VERSION, MCP_TOOL_CONTRACT_VERSION
 from .deferred_index import DeferredKnowledgeIndex
@@ -42,6 +50,19 @@ READ_ONLY = {"readOnlyHint": True, "openWorldHint": False}
 ADDITIVE = {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False}
 DESTRUCTIVE = {"readOnlyHint": False, "destructiveHint": True, "openWorldHint": False}
 VERIFICATION_URI = "wiki://verification"
+RETRY_BASE_SECONDS = 5.0
+RETRY_MAX_SECONDS = 300.0
+# wiki_verify conflicts whose reason alone does not tell the agent what to do.
+VERIFY_CONFLICT_MESSAGES = {
+    "invalid_frontmatter": (
+        "The note was not changed: its frontmatter does not parse, so a verification "
+        "block cannot be added safely. Read the note, fix it with wiki_edit, then verify again."
+    ),
+    "git_head_unreadable": (
+        "The note was not changed: this is a Git repository, but the service cannot read its "
+        "current commit, which a verification must record. Tell the user."
+    ),
+}
 PACKET_RESPONSE_MAX_BYTES = 3800
 PACKET_FIELD_PRIORITY = (
     "kind",
@@ -87,8 +108,18 @@ PACKET_FIELD_PRIORITY = (
 )
 
 
+def retry_delay(attempt: int) -> float:
+    """Seconds to wait before retry number ``attempt`` (from 1) of failed index work."""
+    return min(RETRY_MAX_SECONDS, RETRY_BASE_SECONDS * 2 ** min(attempt - 1, 16))
+
+
 class IndexMutationCoordinator:
-    """Coalesces index requests behind one worker and records observable state."""
+    """Coalesces index requests behind one worker and records observable state.
+
+    A request that was accepted is never dropped: work whose pass failed is kept
+    and retried with a growing delay until a pass covers it, so callers such as
+    the watcher may forget a change once they have requested it.
+    """
 
     def __init__(self, index: KnowledgeIndex, change_log: ChangeLog | None = None) -> None:
         self.index = index
@@ -102,6 +133,11 @@ class IndexMutationCoordinator:
         self._generation_results: dict[int, dict[str, Any]] = {}
         self._pending_full = False
         self._pending_paths: set[str] = set()
+        self._failed_full = False
+        self._failed_paths: set[str] = set()
+        self._failed_attempts = 0
+        self._retry_timer: asyncio.TimerHandle | None = None
+        self._retry_due = False
         self._active_cancel: threading.Event | None = None
         self.indexing_state = "starting"
         self.progress_processed = 0
@@ -111,6 +147,9 @@ class IndexMutationCoordinator:
         self.last_error = ""
         self.consecutive_failures = 0
         self.indexed_revision = ""
+        self.first_pass_done = False
+        self.invalid_notes: dict[str, str] = {}
+        self.retry_error = ""
         self._completion_listeners: list[Callable[[], None]] = []
 
     def add_completion_listener(self, listener: Callable[[], None]) -> None:
@@ -122,6 +161,7 @@ class IndexMutationCoordinator:
             self._worker_task = asyncio.create_task(self._worker())
 
     async def stop(self) -> None:
+        self._cancel_retry()
         if self._worker_task is None:
             return
         if self._active_cancel is not None:
@@ -160,18 +200,71 @@ class IndexMutationCoordinator:
             await self._condition.wait_for(lambda: self._completed_generation >= target)
             return self._generation_results[target]
 
+    def _cancel_retry(self) -> None:
+        self._retry_due = False
+        if self._retry_timer is not None:
+            self._retry_timer.cancel()
+            self._retry_timer = None
+
+    def _retry_now(self) -> None:
+        self._retry_timer = None
+        self._retry_due = True
+        self._request_event.set()
+
+    def _work_failed(self, full: bool, paths: set[str], error: str) -> None:
+        self._failed_full = self._failed_full or full
+        self._failed_paths |= paths
+        self._schedule_retry(error)
+
+    def _schedule_retry(self, error: str) -> None:
+        self._failed_attempts += 1
+        self.retry_error = error
+        if self._retry_timer is None:
+            self._retry_timer = asyncio.get_running_loop().call_later(
+                retry_delay(self._failed_attempts), self._retry_now
+            )
+
+    def _work_succeeded(self, full: bool, paths: set[str], unreadable: set[str]) -> None:
+        """``unreadable``: notes the pass could not read. They are tried again here,
+        because the watcher sees no change when they become readable."""
+        new = unreadable - self._failed_paths
+        if full:
+            self.first_pass_done = True
+            self._failed_full = False
+            self._failed_paths.clear()
+        else:
+            self._failed_paths -= paths
+        self._failed_paths |= unreadable
+        if new or not (self._failed_full or self._failed_paths):
+            # A new note need not wait as long as work that has failed for a while.
+            self._failed_attempts = 0
+            self.retry_error = ""
+            self._cancel_retry()
+        if unreadable:
+            self._schedule_retry(f"temporarily unreadable notes: {len(unreadable)}")
+
     async def _worker(self) -> None:
         while True:
             await self._request_event.wait()
             self._request_event.clear()
             async with self._condition:
+                retrying = self._pending_generation <= self._completed_generation
+                if not retrying:
+                    run_full = self._pending_full
+                    run_paths = set(self._pending_paths)
+                    self._pending_full = False
+                    self._pending_paths.clear()
+                elif self._retry_due:
+                    # A pass of its own: work that keeps failing must not take
+                    # new requests down with it.
+                    self._retry_due = False
+                    run_full = self._failed_full
+                    run_paths = set(self._failed_paths)
+                else:
+                    continue
                 generation = self._completed_generation + 1
                 self._running_generation = generation
                 self.indexing_state = "indexing"
-                run_full = self._pending_full
-                run_paths = set(self._pending_paths)
-                self._pending_full = False
-                self._pending_paths.clear()
                 self.progress_processed = 0
                 self.progress_total = 0
                 self._active_cancel = threading.Event()
@@ -199,7 +292,7 @@ class IndexMutationCoordinator:
                             return self.index.reindex_paths(run_paths)
                         return self.index.reindex()
 
-                def mutate_index() -> tuple[dict[str, Any], list[tuple[str, str]], bool]:
+                def mutate_index() -> tuple[dict[str, Any], list[tuple[str, str]], bool, dict[str, str], set[str]]:
                     # Snapshots stay out of ``detail``: it feeds the revision hash.
                     track = hasattr(self.index, "note_hashes")
                     track_revision = hasattr(self.index, "index_revision")
@@ -208,9 +301,18 @@ class IndexMutationCoordinator:
                     detail = run_reindex()
                     after = self.index.note_hashes() if track else {}
                     revision_after = self.index.index_revision() if track_revision else None
-                    return detail, diff_note_hashes(before, after), revision_before != revision_after
+                    invalid = self.index.invalid_notes() if hasattr(self.index, "invalid_notes") else {}
+                    return (
+                        detail,
+                        diff_note_hashes(before, after),
+                        revision_before != revision_after,
+                        dict(invalid),
+                        self.index.unreadable_notes() if hasattr(self.index, "unreadable_notes") else set(),
+                    )
 
-                detail, note_changes, store_changed = await asyncio.to_thread(mutate_index)
+                detail, note_changes, store_changed, self.invalid_notes, unreadable = await asyncio.to_thread(
+                    mutate_index
+                )
                 self.change_log.record(note_changes)
                 if store_changed and not note_changes:
                     # No note changed, yet stored state did (a commit moved a
@@ -226,14 +328,22 @@ class IndexMutationCoordinator:
                 self.last_error = ""
                 self.consecutive_failures = 0
                 self.indexing_state = "idle"
+                # The index may turn a targeted pass into a full one.
+                read_all = run_full or detail.get("mode") == "full"
+                self._work_succeeded(run_full, run_paths, unreadable if read_all else unreadable & run_paths)
                 result = {"status": "ok", "generation": generation, "detail": detail}
                 index_changed = self.indexed_revision != previous_revision
             except Exception as error:
                 self.last_failure_utc = datetime.now(timezone.utc).isoformat()
                 self.last_error = str(error)
-                self.consecutive_failures += 1
+                if not retrying:
+                    # Counts failed requests: at two, health is degraded and the runner
+                    # refuses the service. Retries of one bad path must not get there;
+                    # they show in index_incomplete and retry_error.
+                    self.consecutive_failures += 1
                 self.indexing_state = "error"
                 LOGGER.exception("Wiki index mutation failed")
+                self._work_failed(run_full, run_paths, str(error))
                 result = {"status": "error", "generation": generation, "error": str(error)}
 
             async with self._condition:
@@ -244,6 +354,8 @@ class IndexMutationCoordinator:
                 if self._pending_generation <= generation:
                     self._pending_generation = generation
                 else:
+                    self._request_event.set()
+                if self._retry_due:
                     self._request_event.set()
                 # Only waiters for the latest few generations can still exist.
                 for old_generation in list(self._generation_results):
@@ -268,6 +380,15 @@ class IndexMutationCoordinator:
             "completed_generation": self._completed_generation,
             "progress_processed": self.progress_processed,
             "progress_total": self.progress_total,
+            # Some notes are missing from search, or search still returns their old text.
+            "index_incomplete": bool(
+                not self.first_pass_done
+                or self._failed_full
+                or self._failed_paths
+                or self.invalid_notes
+            ),
+            "invalid_notes": dict(self.invalid_notes),
+            "retry_error": self.retry_error,
         }
 
 
@@ -361,6 +482,15 @@ class SchemaAuditCoordinator:
 
     def snapshot(self) -> dict[str, Any]:
         report = copy.deepcopy(self._report)
+        if not self._completed_generation:
+            report["message"] = (
+                "No schema audit has finished yet, so this empty report is not a clean result. "
+                + (
+                    "The last attempt failed (see audit.last_error); calling again retries it."
+                    if self._state == "error"
+                    else "Call again shortly."
+                )
+            )
         report["audit"] = {
             "status": self._state,
             "generation": self._generation,
@@ -368,7 +498,8 @@ class SchemaAuditCoordinator:
             "last_success_utc": self._last_success_utc,
             "last_failure_utc": self._last_failure_utc,
             "last_error": self._last_error,
-            "stale": self._stale,
+            # A refresh clears the flag when it starts, but serves the old findings until it ends.
+            "stale": self._stale or self._state in {"scheduled", "running"},
         }
         report["index"] = self.index_coordinator.snapshot()
         return report
@@ -460,6 +591,103 @@ def _packet_abstract(packet: dict[str, Any]) -> str:
     return ""
 
 
+def note_trust(packet: dict[str, Any], queue_entry: dict[str, Any] | None) -> dict[str, Any]:
+    """Trust signals of the note behind a search result; anything unknown asks for verification."""
+    return {
+        "status": packet.get("status"),
+        "last_verified": packet.get("last_verified"),
+        "schema_health": packet.get("schema_health"),
+        "freshness_state": packet.get("freshness_state"),
+        "evidence_state": packet.get("evidence_state"),
+        "verification_required": (
+            packet.get("status") != "active"
+            or bool(packet.get("needs_verification", False))
+            or packet.get("verification_required") is not False
+            or queue_entry is not None
+        ),
+        "verification_reasons": list(queue_entry["reasons"]) if queue_entry else [],
+    }
+
+
+def frontmatter_problem(content: str) -> str:
+    """Why a note's frontmatter does not parse, in a few words; empty when it does."""
+    try:
+        frontmatter.loads(content.lstrip("\ufeff"))
+    except Exception as error:
+        mark = getattr(error, "problem_mark", None)
+        problem = getattr(error, "problem", None) or str(error)
+        return _bounded_string(f"line {mark.line + 1}: {problem}" if mark else problem, 200)
+    return ""
+
+
+def warn_about_frontmatter(result: dict[str, Any], content: str) -> None:
+    problem = frontmatter_problem(content)
+    if problem:
+        result["warning"] = (
+            f"Saved, but the frontmatter does not parse ({problem}). "
+            "The note cannot be indexed until this is fixed."
+        )
+
+
+def broken_notes_in(scope: str, invalid_notes: dict[str, str]) -> str:
+    """The notes under a cleaned path prefix that cannot be indexed, with reasons; the first three."""
+    broken = [
+        f"{path} ({reason})"
+        for path, reason in sorted(invalid_notes.items())
+        if path == scope or path.startswith(f"{scope}/")
+    ]
+    return ", ".join(broken[:3]) + (f" and {len(broken) - 3} more" if len(broken) > 3 else "")
+
+
+def allowed_hosts() -> list[str]:
+    """Host names besides loopback that clients may use, from ``KB_ALLOWED_HOSTS``.
+
+    Ports are ignored: the container is published on another port than it listens on.
+    """
+    hosts = []
+    for entry in os.getenv("KB_ALLOWED_HOSTS", "").split(","):
+        entry = entry.strip()
+        if not entry:
+            continue
+        # "*." is an unfinished "*.example.com", not the "*" that allows every host.
+        name = re.fullmatch(r"(?!\*\.(?::|\Z))([A-Za-z0-9._*?-]*[A-Za-z0-9_*?-])\.?(:\d+)?", entry)
+        address = re.fullmatch(r"\[(.+)\](:\d+)?", entry)
+        try:
+            # Clients send an IPv6 address in its shortest form.
+            hosts.append(name[1] if name else str(IPv6Address(address[1] if address else entry)))
+        except ValueError:
+            raise ValueError(
+                f"KB_ALLOWED_HOSTS takes host names separated by commas, not {entry!r}"
+            ) from None
+    return hosts
+
+
+class GuardedPath:
+    """Applies the MCP endpoint's Host and Origin check to one path of the parent app."""
+
+    def __init__(self, app: Any, path: str, hosts: list[str]) -> None:
+        self.app = app
+        self.path = path
+        self.guarded = HostOriginGuardMiddleware(app, allowed_hosts=hosts, mode="strict")
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        guarded = scope["type"] == "http" and scope["path"] == self.path
+        await (self.guarded if guarded else self.app)(scope, receive, send)
+
+
+class SlashlessPath:
+    """Serves ``/mcp`` as ``/mcp/``: a mount never matches its own path without the slash."""
+
+    def __init__(self, app: Any, path: str) -> None:
+        self.app = app
+        self.path = path
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] == "http" and scope["path"] == self.path:
+            scope = {**scope, "path": f"{self.path}/"}
+        await self.app(scope, receive, send)
+
+
 def compact_context_packet(packet: dict[str, Any]) -> dict[str, Any]:
     compact: dict[str, Any] = {}
     for key in PACKET_FIELD_PRIORITY:
@@ -497,6 +725,7 @@ def create_app(*, defer_index_build: bool = False):
     wait for it; a failed build is reported by ``/health`` as degraded.
     """
     settings = Settings.load()
+    hosts = allowed_hosts()
     if defer_index_build:
         def build_index():
             # Probe and, if needed, quarantine a corrupt store before opening it.
@@ -514,6 +743,7 @@ def create_app(*, defer_index_build: bool = False):
     coordinator.add_completion_listener(audit_coordinator.index_changed)
     # head: the last git HEAD seen (None until one is read).
     watch_state: dict[str, Any] = {"signature": {}, "head": None}
+    baseline_taken = asyncio.Event()
 
     mcp = FastMCP(
         "repo-knowledge",
@@ -537,18 +767,20 @@ def create_app(*, defer_index_build: bool = False):
             return
         previous = watch_state["head"]
         watch_state["head"] = current
-        if previous is not None and current != previous:
+        # No previous value: git failed before the startup pass, which then compared
+        # no note with its commit.
+        if current != previous:
             await coordinator.request_reindex("head_moved", wait=False)
+            audit_coordinator.mark_stale()
 
     async def watcher_loop():
-        if defer_index_build:
-            try:
-                await index.wait_ready()
-            except Exception:
-                # The startup reindex reports the failure through /health.
-                return
+        # Without the startup baseline every note would look changed.
+        await baseline_taken.wait()
         while True:
             await asyncio.sleep(settings.watch_interval_seconds)
+            if defer_index_build and not index.is_ready:
+                # The startup reindex reports the failure through /health.
+                continue
             await check_head()
             if not hasattr(index, "wiki_signature"):
                 await coordinator.request_reindex("watcher", wait=False)
@@ -565,20 +797,33 @@ def create_app(*, defer_index_build: bool = False):
                 audit_coordinator.mark_stale()
 
     async def startup_reindex_loop():
+        if defer_index_build:
+            with contextlib.suppress(Exception):
+                # A failed build is reported by the startup pass below.
+                await index.wait_ready()
         if settings.watch_interval_seconds > 0:
-            # Read before the startup pass, which then covers this HEAD; the
-            # watcher reindexes fully only when HEAD moves after it.
+            # HEAD and the files are read before the startup pass, which then
+            # covers them; whatever moves after this point is the watcher's.
             head = await read_head()
             if head is not None:
                 watch_state["head"] = head
-        result = await coordinator.request_reindex("startup")
-        # hasattr() on a still-building index would block the event loop.
-        if (not defer_index_build or index.is_ready) and hasattr(index, "wiki_signature"):
-            try:
-                watch_state["signature"] = await asyncio.to_thread(index.wiki_signature)
-            except Exception:
-                LOGGER.warning("Initial wiki signature scan failed", exc_info=True)
-        return result
+            # hasattr() on a still-building index would block the event loop.
+            if (not defer_index_build or index.is_ready) and hasattr(index, "wiki_signature"):
+                try:
+                    watch_state["signature"] = await asyncio.to_thread(index.wiki_signature)
+                except Exception:
+                    LOGGER.warning("Initial wiki signature scan failed", exc_info=True)
+        try:
+            removed = await asyncio.to_thread(remove_stale_staging_files, settings.wiki_root)
+            if removed:
+                LOGGER.info("Removed %d staged notes that a killed write left in the wiki", removed)
+        except Exception:
+            LOGGER.warning("Clean-up of staged notes failed", exc_info=True)
+        # Started only now, so a write that arrives first joins the startup pass
+        # instead of running ahead of it on an index that was never built.
+        coordinator.start()
+        baseline_taken.set()
+        return await coordinator.request_reindex("startup")
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -587,7 +832,6 @@ def create_app(*, defer_index_build: bool = False):
             mcp_runtime["running"] = True
             if defer_index_build:
                 index.start()
-            coordinator.start()
             # Indexing is best-effort background work; MCP becomes available
             # immediately instead of waiting on startup scans or embeddings.
             startup_task = asyncio.create_task(startup_reindex_loop())
@@ -624,6 +868,8 @@ def create_app(*, defer_index_build: bool = False):
             "embedding_model": settings.embedding_model,
             "watch_interval_seconds": str(settings.watch_interval_seconds),
             **index_state,
+            # Any host may read this, so the paths stay in wiki_schema_report.
+            "invalid_notes": len(index_state["invalid_notes"]),
         }
         if status_code == 200:
             return payload
@@ -633,6 +879,10 @@ def create_app(*, defer_index_build: bool = False):
                 **payload,
             },
         )
+
+    # Lists note paths, so it gets the same guard as the MCP endpoint below;
+    # /health and /version stay open to probes.
+    app.add_middleware(GuardedPath, path="/changes", hosts=hosts)
 
     @app.get("/changes")
     async def changes(since: int = 0, epoch: str | None = None):
@@ -659,6 +909,8 @@ def create_app(*, defer_index_build: bool = False):
         """Search wiki notes, including pending investigations (unverified). depth='abstract' returns one-line summaries with trust signals; 'packet' returns compact context packets; wiki_read returns the full note. path_prefix scopes to a subtree; include_inactive adds deprecated/superseded notes; relations adds each result's declared links (out/in)."""
         scope = path_prefix.strip() if isinstance(path_prefix, str) and path_prefix.strip() else None
         results = []
+        # Read before the search: a pass that ends meanwhile only costs a needless retry.
+        indexing = mcp_runtime["running"] and not coordinator.first_pass_done
         graph = index.graph() if relations else None
         queue_entries = {entry["path"]: entry for entry in index.verification_queue()["queue"]}
         for r in index.search(query, top_k, include_inactive, path_prefix=scope):
@@ -671,8 +923,8 @@ def create_app(*, defer_index_build: bool = False):
                     canonical_packet["summary"] = r.context
                 entry = queue_entries.get(canonical_packet["source"])
                 canonical_packet["verification_reasons"] = list(entry["reasons"]) if entry else []
-                if entry is not None:
-                    canonical_packet["verification_required"] = True
+                trust = note_trust(canonical_packet, entry)
+                canonical_packet["verification_required"] = trust["verification_required"]
                 if depth == "abstract":
                     item = {
                         "record_type": "packet",
@@ -680,20 +932,7 @@ def create_app(*, defer_index_build: bool = False):
                         "kind": canonical_packet.get("kind"),
                         "relevance_score": r.score,
                         "abstract": _packet_abstract(canonical_packet),
-                        "trust": {
-                            "status": canonical_packet.get("status"),
-                            "last_verified": canonical_packet.get("last_verified"),
-                            "schema_health": canonical_packet.get("schema_health"),
-                            "freshness_state": canonical_packet.get("freshness_state"),
-                            "evidence_state": canonical_packet.get("evidence_state"),
-                            "verification_required": (
-                                canonical_packet.get("status") != "active"
-                                or bool(canonical_packet.get("needs_verification", False))
-                                or canonical_packet.get("verification_required") is not False
-                                or entry is not None
-                            ),
-                            "verification_reasons": list(entry["reasons"]) if entry else [],
-                        },
+                        "trust": trust,
                     }
                 else:
                     item = {
@@ -717,6 +956,11 @@ def create_app(*, defer_index_build: bool = False):
                         "relevance_score": r.score,
                         "context": r.context,
                     }
+                # Without a packet, the status stored with the chunk is all that is known.
+                owner = getattr(r, "canonical_packet", None) or {
+                    "status": (getattr(r, "metadata", None) or {}).get("note_status") or None
+                }
+                item["trust"] = note_trust(owner, queue_entries.get(r.source_file))
             if graph is not None:
                 item["relations"] = graph_relations_for(graph, r.source_file)
             results.append(item)
@@ -726,11 +970,29 @@ def create_app(*, defer_index_build: bool = False):
         }
         if scope:
             diagnostics["path_prefix"] = scope
+        if indexing:
+            diagnostics["indexing"] = True
         if not results:
-            diagnostics["message"] = (
-                "No wiki result met the minimum relevance threshold; "
-                "treat this as a knowledge gap and continue with code inspection."
-            )
+            if indexing:
+                message = (
+                    "The service has just started and is still indexing the wiki, so notes may be "
+                    "missing from search: retry shortly before concluding that nothing is documented."
+                )
+            elif scope and not (tree := index.tree(path_prefix=scope))["total_notes"]:
+                broken = broken_notes_in(tree["path"], coordinator.invalid_notes)
+                message = (
+                    f"path_prefix '{scope}' has only notes that cannot be indexed: {broken}. "
+                    "They become searchable once fixed."
+                    if broken
+                    else f"path_prefix '{scope}' matches no wiki note. Prefixes are relative to the "
+                    "wiki folder, without its own name; wiki_tree lists them."
+                )
+            else:
+                message = (
+                    "No wiki result met the minimum relevance threshold; "
+                    "treat this as a knowledge gap and continue with code inspection."
+                )
+            diagnostics["message"] = message
         return {"results": results, "diagnostics": diagnostics}
 
     @mcp.tool(annotations=READ_ONLY)
@@ -749,6 +1011,7 @@ def create_app(*, defer_index_build: bool = False):
         """Atomically create or replace a whole Markdown note. Re-read it first; prefer wiki_edit for changes to an existing note."""
         result = await asyncio.to_thread(index.write_doc, path, content)
         if result["status"] == "ok":
+            warn_about_frontmatter(result, content)
             await coordinator.request_reindex(
                 "wiki_write",
                 paths={result["path"]},
@@ -759,7 +1022,7 @@ def create_app(*, defer_index_build: bool = False):
 
     @mcp.tool(annotations=DESTRUCTIVE)
     async def wiki_delete(path: str):
-        """Delete a Markdown note that no other note links to."""
+        """Delete a Markdown note that no other note links or relates to."""
         result = await asyncio.to_thread(index.delete_doc, path)
         if result["status"] == "ok":
             await coordinator.request_reindex(
@@ -772,7 +1035,7 @@ def create_app(*, defer_index_build: bool = False):
 
     @mcp.tool(annotations=DESTRUCTIVE)
     async def wiki_rename(source_path: str, destination_path: str):
-        """Atomically rename a Markdown note that no other note links to."""
+        """Atomically rename a Markdown note that no other note links or relates to."""
         result = await asyncio.to_thread(index.rename_doc, source_path, destination_path)
         if result["status"] == "ok":
             await coordinator.request_reindex(
@@ -831,6 +1094,9 @@ def create_app(*, defer_index_build: bool = False):
         """Atomically replace one exact, unique fragment of an existing note. Copy old_text exactly from wiki_read; line-ending differences are tolerated; new_text may be empty. A missing note, missing text or several matches return a conflict without writing."""
         result = await asyncio.to_thread(index.edit_doc, path, old_text, new_text)
         if result["status"] == "ok":
+            with contextlib.suppress(OSError, ValueError):  # already saved: a check must not fail it
+                saved = await asyncio.to_thread(index.read_doc, result["path"])
+                warn_about_frontmatter(result, saved["content"])
             await coordinator.request_reindex(
                 "wiki_edit",
                 paths={result["path"]},
@@ -850,6 +1116,11 @@ def create_app(*, defer_index_build: bool = False):
                 wait=False,
             )
             audit_coordinator.mark_stale()
+        elif "reason" in outcome and "message" not in outcome:
+            reason = outcome["reason"]
+            outcome["message"] = VERIFY_CONFLICT_MESSAGES.get(
+                reason, f"The note was not changed: {reason.replace('_', ' ')}."
+            )
         return outcome
 
     class WikiNotesProvider(Provider):
@@ -891,7 +1162,16 @@ def create_app(*, defer_index_build: bool = False):
             return list(resources)
 
     def read_note(path: str) -> str:
-        return index.read_doc(path)["content"]
+        try:
+            return index.read_doc(path)["content"]
+        except UnicodeDecodeError:
+            raise  # the note exists; a ValueError otherwise means a path that can name none
+        except (FileNotFoundError, ValueError) as error:
+            uri = NOTE_URI_PREFIX + quote(path, safe="/")
+            message = f"Resource not found: {uri!r}"
+            if isinstance(error, ValueError):
+                message += f" ({error})"
+            raise MCPError(code=INVALID_PARAMS, message=message, data={"uri": uri}) from None
 
     mcp.add_provider(WikiNotesProvider())
 
@@ -921,12 +1201,14 @@ def create_app(*, defer_index_build: bool = False):
         """Notes to re-check, each with the reasons: changed evidence or dependency, uncertain, never verified, stale."""
         return index.verification_queue()
 
-    mcp_app = mcp.http_app(path="/")
+    # There is no authentication: without this check a web page whose name
+    # resolves to this address (DNS rebinding) could read and write notes.
+    mcp_app = mcp.http_app(path="/", host_origin_protection=True, allowed_hosts=hosts)
 
     canonical_mcp_path = settings.mcp_path
     legacy_mcp_path = canonical_mcp_path[:-1] if canonical_mcp_path.endswith("/") else canonical_mcp_path
     app.mount(canonical_mcp_path, mcp_app)
     if legacy_mcp_path and legacy_mcp_path != canonical_mcp_path:
-        app.mount(legacy_mcp_path, mcp_app)
+        app.add_middleware(SlashlessPath, path=legacy_mcp_path)
 
     return app

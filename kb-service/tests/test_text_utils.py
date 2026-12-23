@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import os
 import sys
 import unittest
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -10,7 +12,7 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-from kb_service.text_utils import markdown_chunks, merge_contexts_without_overlap
+from kb_service.text_utils import markdown_chunks, markdown_link_paths, merge_contexts_without_overlap, relative_md_paths
 
 
 def token_count(text: str) -> int:
@@ -69,12 +71,47 @@ print("world")
         self.assertEqual(body_words, words)
         self.assertEqual(len(body_words), len(set(body_words)))
 
+    def test_heading_path_longer_than_the_budget_is_shortened(self) -> None:
+        heading = " ".join(f"h{index}" for index in range(50))
+        result = self.chunk(f"# {heading}\n\n" + " ".join(f"w{index}" for index in range(30)), budget=16)
+
+        self.assertTrue(all(token_count(item.text) <= 16 for item in result))
+        words = [word for item in result for word in item.text.split() if word.startswith("w")]
+        self.assertEqual(words, [f"w{index}" for index in range(30)])
+
     def test_adjacent_merge_removes_exact_overlap(self) -> None:
         merged = merge_contexts_without_overlap(
             ["alpha beta gamma", "gamma delta", "delta epsilon"]
         )
 
         self.assertEqual(merged, "alpha beta gamma delta epsilon")
+
+
+class WikiPathTests(unittest.TestCase):
+    def test_links_out_of_the_wiki_are_not_listed(self) -> None:
+        with TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir) / "wiki"
+            root.mkdir()
+            outside = Path(tmpdir) / "secret.md"
+            outside.write_text("secret", encoding="utf-8")
+            (root / "a.md").write_text("a", encoding="utf-8")
+            try:
+                os.symlink(outside, root / "leak.md")
+                os.symlink(root / "a.md", root / "inside.md")
+                os.symlink(root, Path(tmpdir) / "link", target_is_directory=True)
+            except OSError as error:
+                self.skipTest(f"cannot create symlinks: {error}")
+            self.assertEqual([p.name for p in relative_md_paths(root)], ["a.md", "inside.md"])
+            # A wiki root that is itself a link is still the wiki.
+            self.assertEqual([p.name for p in relative_md_paths(Path(tmpdir) / "link")], ["a.md", "inside.md"])
+
+    def test_markdown_links_resolve_from_the_linking_note(self) -> None:
+        text = """[a](../rules/a.md) [b](b%20c.md#part "title") [c](/top.md) ![i](img.png)
+[d](<with space.md>) [e](https://example.test/x.md) [f](#local) [g](../../out.md)"""
+        self.assertEqual(
+            markdown_link_paths(text, "notes/n.md"),
+            {"rules/a.md", "notes/b c.md", "top.md", "notes/img.png", "notes/with space.md"},
+        )
 
 
 if __name__ == "__main__":

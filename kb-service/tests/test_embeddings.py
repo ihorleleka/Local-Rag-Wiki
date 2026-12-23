@@ -19,6 +19,11 @@ class DummyEmbeddingFunction:
 
     def __init__(self) -> None:
         self.downloaded = False
+        self.batches = []
+        self.model = object()
+        self.tokenizer = DummyTokenizer()
+        self.tokenizer.padding = self.tokenizer.window = 256
+        self.during_call = []
 
     def _download_model_if_not_exists(self) -> None:
         self.downloaded = True
@@ -27,12 +32,23 @@ class DummyEmbeddingFunction:
         return 256
 
     def __call__(self, texts):
-        return [[0.1, 0.2, 0.3] for _ in texts]
+        # Chroma encodes text by text and stacks the results, as this does.
+        lengths = [len(self.tokenizer.encode(text).ids) for text in texts[:1]]
+        while self.during_call:
+            self.during_call.pop()()
+        lengths += [len(self.tokenizer.encode(text).ids) for text in texts[1:]]
+        if len(set(lengths)) > 1:
+            raise ValueError("setting an array element with a sequence")
+        self.batches.append((list(texts), lengths[0]))
+        return [[float(len(text)), 0.2, 0.3] for text in texts]
 
 
 class DummyEncoding:
     def __init__(self, ids) -> None:
         self.ids = ids
+
+    def pad(self, length, *, pad_id=0, pad_token="[PAD]") -> None:
+        self.ids += [pad_id] * (length - len(self.ids))
 
 
 class DummyTokenizer:
@@ -40,6 +56,9 @@ class DummyTokenizer:
 
     def __init__(self) -> None:
         self.truncation_disabled = False
+        self.padding = 0
+        self.window = None
+        self.vocabulary = {"setup": 7, "connection": 0}
         self.padding_disabled = False
         DummyTokenizer.last_instance = self
 
@@ -54,12 +73,21 @@ class DummyTokenizer:
 
     def no_padding(self) -> None:
         self.padding_disabled = True
+        self.padding = 0
+
+    def enable_padding(self, *, pad_id=0, pad_token="[PAD]", length=0) -> None:
+        self.padding = length
 
     def encode(self, text, add_special_tokens=True):
         ids = list(range(len(text.split())))
         if add_special_tokens:
             ids = [101, *[i + 1 for i in ids], 102]
-        return DummyEncoding(ids)
+        encoding = DummyEncoding(ids[: self.window])
+        encoding.pad(self.padding)
+        return encoding
+
+    def token_to_id(self, token):
+        return self.vocabulary.get(token)
 
     def decode(self, token_ids, skip_special_tokens=True):
         return " ".join(f"tok{token_id}" for token_id in token_ids)
@@ -91,9 +119,33 @@ class EmbeddingProviderTests(unittest.TestCase):
         provider = self.embeddings.OnnxMiniLmProvider("all-MiniLM-L6-v2")
 
         self.assertEqual(provider.max_input_tokens, 256)
-        self.assertEqual(provider.embed(["a", "b"]), [[0.1, 0.2, 0.3], [0.1, 0.2, 0.3]])
+        self.assertEqual(provider.embed(["a", "b"]), [[1.0, 0.2, 0.3], [1.0, 0.2, 0.3]])
         self.assertTrue(DummyTokenizer.last_instance.truncation_disabled)
         self.assertTrue(DummyTokenizer.last_instance.padding_disabled)
+
+    def test_similar_lengths_are_embedded_together_and_padded_to_the_longest(self) -> None:
+        provider = self.embeddings.OnnxMiniLmProvider("all-MiniLM-L6-v2")
+        function = provider._embedding_function
+
+        texts = ["w " * count for count in (40, 1, 300, 2)] + ["w w w"] * 30
+        vectors = provider.embed(texts)
+        self.assertEqual([vector[0] for vector in vectors], [float(len(text)) for text in texts])
+        # Two special tokens each, and no more than the model window.
+        self.assertEqual([(len(batch), length) for batch, length in function.batches], [(32, 5), (2, 256)])
+        self.assertEqual(provider.embed([]), [])
+
+    def test_a_search_during_indexing_does_not_change_the_padding(self) -> None:
+        provider = self.embeddings.OnnxMiniLmProvider("all-MiniLM-L6-v2")
+        function = provider._embedding_function
+        function.during_call.append(lambda: provider.embed(["query"]))
+
+        self.assertEqual(len(provider.embed(["one", "one two three"])), 2)
+        self.assertEqual([length for _, length in function.batches], [3, 5])
+
+    def test_ordinary_words_are_the_ones_the_model_knows_whole(self) -> None:
+        provider = self.embeddings.OnnxMiniLmProvider("all-MiniLM-L6-v2")
+        for word, known in (("setup", True), ("connection", True), ("nginx", False)):
+            self.assertIs(provider.is_ordinary_word(word), known, word)
 
     def test_token_helpers_use_tokenizer(self) -> None:
         provider = self.embeddings.OnnxMiniLmProvider("all-MiniLM-L6-v2")

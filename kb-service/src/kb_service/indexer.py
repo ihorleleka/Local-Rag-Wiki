@@ -4,22 +4,34 @@ import json
 import os
 import re
 import sqlite3
+import sqlite3
 import threading
 import logging
+import errno
 import fnmatch
+import functools
+import unicodedata
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Callable
+from urllib.parse import unquote
 
 import chromadb
 import frontmatter
+import yaml
 
 from .embeddings import OnnxMiniLmProvider
-from .atomic_io import atomic_write_text
+from .atomic_io import atomic_write_text, make_directories
 from .contract import INDEX_SCHEMA_VERSION
 from .graph import build_graph, entity_values, parse_relations, relations_for as _graph_relations_for, resolve_target
-from .evidence import EvidenceInspector, EvidenceReport, declared_evidence_report, read_head_commit
+from .evidence import (
+    EvidenceInspector,
+    EvidenceReport,
+    declared_evidence_report,
+    has_git_data,
+    read_head_commit,
+)
 from .verification import (
     QUEUE_REASONS,
     VERIFICATION_RESULTS,
@@ -27,14 +39,21 @@ from .verification import (
     parse_verification,
     render_frontmatter_update,
 )
-from .lexical import is_identifier_like, lexical_terms
+from .lexical import (
+    SOFTWARE_WORDS,
+    has_similar_word,
+    is_identifier_like,
+    is_written_as_name,
+    lexical_terms,
+)
 from .reranker import load_reranker
-from .vector_store_safety import _INDEX_DATABASE_FILES, _has_collection, _quarantine
+from .vector_store_safety import _INDEX_DATABASE_FILES, _has_collection, quarantine_files
 from .store import STORE_VERSION, IndexStore
 from .settings import Settings
 from .text_utils import (
     extract_links,
     markdown_chunks,
+    markdown_link_paths,
     merge_contexts_without_overlap,
     relative_md_paths,
     sha256_text,
@@ -160,6 +179,77 @@ HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$", re.MULTILINE)
 
 LOGGER = logging.getLogger(__name__)
 
+NOTE_URI_PREFIX = "wiki://notes/"
+# Names Windows keeps for devices, with or without an extension.
+_RESERVED_NAMES = re.compile(r"(?:con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[0-9\u00b9\u00b2\u00b3])\s*(?:\..*)?", re.IGNORECASE)
+# File systems allow 255 bytes; the staged copy of an atomic write adds up to 14.
+_MAX_NAME_BYTES = 240
+_MAX_SLUG_BYTES = 120
+
+
+class InvalidNoteError(Exception):
+    """One note cannot be read or parsed. ``str()`` is a reason without host paths."""
+
+    def __init__(self, code: str, reason: str) -> None:
+        super().__init__(" ".join(reason.split())[:180])
+        self.code = code
+
+
+class UnavailableNoteError(InvalidNoteError):
+    """The system refuses to hand over a note for now: a lock, a permission, a sync client.
+
+    Says nothing about the note, and its size and time will not change when the
+    cause goes away. So its index entry stays and the note has to be tried again.
+    """
+
+    def __init__(self, error: OSError) -> None:
+        super().__init__(
+            "temporarily_unreadable", f"temporarily unreadable: {error.strerror or type(error).__name__}"
+        )
+
+
+class EmbeddingModelError(RuntimeError):
+    """The model or its tokenizer failed, which no single note is to blame for."""
+
+
+# System errors that would hit the next note just the same.
+_EXHAUSTED = {
+    errno.EMFILE, errno.ENFILE, errno.ENOMEM, errno.EAGAIN,
+    errno.ENOSPC, getattr(errno, "EDQUOT", errno.ENOSPC), errno.EROFS, errno.EIO,
+}
+# System errors about what the note asks for, such as a path or argument that is too long.
+_REFUSED_REQUESTS = {errno.E2BIG, errno.ENAMETOOLONG, errno.EINVAL, errno.ELOOP}
+
+
+def _note_problem(error: Exception, roots: tuple[Path, ...]) -> InvalidNoteError | None:
+    """The failure to build one note's entry as that note's problem; None when it is not.
+
+    An entry is built from the note's own text, so a failure is about that note
+    unless it comes from what all notes share: the embedding model, the
+    database, memory, or an exhausted system.
+    """
+    if isinstance(error, InvalidNoteError):
+        return error
+    if isinstance(error, (EmbeddingModelError, sqlite3.Error, MemoryError)):
+        return None
+    if isinstance(error, OSError):
+        if error.errno in _EXHAUSTED:
+            return None
+        if error.errno not in _REFUSED_REQUESTS:
+            return UnavailableNoteError(error)
+        detail = error.strerror or ""
+    else:
+        detail = str(error)
+        for root in roots:
+            detail = detail.replace(str(root), "")
+    return InvalidNoteError("unindexable_note", f"cannot be indexed: {type(error).__name__}: {detail}".rstrip(": "))
+
+
+def _readable_path(rel: str) -> str:
+    """A path that can be shown and sent; Linux allows names that are not text."""
+    return rel.encode("utf-8", errors="backslashreplace").decode("utf-8")
+
+
 @dataclass
 class SearchResult:
     source_file: str
@@ -169,6 +259,9 @@ class SearchResult:
     record_type: str = "chunk"
     context_packet: dict[str, Any] | None = None
     metadata: dict[str, Any] | None = None
+    # The packet of the note this result comes from, also for chunks. A note that
+    # compiles into no packet has only the trust fields here.
+    canonical_packet: dict[str, Any] | None = None
 
 
 @dataclass
@@ -184,6 +277,7 @@ class SearchCandidate:
     dense_rank: int | None = None
     lexical_rank: int | None = None
     fused_score: float = 0.0
+    evidence_changed_penalty: float = EVIDENCE_CHANGED_PENALTY
 
     @property
     def trust_delta(self) -> float:
@@ -199,7 +293,7 @@ class SearchCandidate:
         if packet.get("verification_required", packet.get("needs_verification", False)):
             delta -= UNVERIFIED_PACKET_PENALTY
         if str(packet.get("evidence_state", "")) in CHANGED_EVIDENCE_STATES:
-            delta -= EVIDENCE_CHANGED_PENALTY
+            delta -= self.evidence_changed_penalty
         return delta
 
     @property
@@ -302,6 +396,74 @@ def _pending_age_days(metadata: dict[str, Any]) -> int | None:
     return max(0, (date.today() - started).days)
 
 
+def _age_gap(kind: str, status: str, last_verified: str | None, pending_age: int | None, settings: Any) -> str | None:
+    """The gap that depends on today's date, if any."""
+    if status == "pending":
+        if pending_age is not None and pending_age > int(getattr(settings, "pending_max_days", 7)):
+            return f"pending for {pending_age} days; verify and promote or delete it"
+        return "pending candidate; not verified"
+    if not last_verified:
+        return "missing last_verified"
+    if _freshness(last_verified, settings) == "stale" and kind in _staleness_kinds(settings):
+        return "last_verified exceeds staleness threshold"
+    return None
+
+
+def _is_age_gap(gap: str) -> bool:
+    return gap in {
+        "pending candidate; not verified",
+        "missing last_verified",
+        "last_verified exceeds staleness threshold",
+    } or (gap.startswith("pending for ") and gap.endswith("; verify and promote or delete it"))
+
+
+def _freshness(last_verified: str | None, settings: Any) -> str:
+    verified = _parse_last_verified(last_verified)
+    if verified is None:
+        return "unknown"
+    return "stale" if verified < date.today() - timedelta(days=settings.staleness_days) else "current"
+
+
+def _with_current_trust(packet: dict[str, Any], metadata: dict[str, Any], settings: Any) -> dict[str, Any]:
+    """The packet with its trust fields as of today.
+
+    Time passes without a note changing, so a stored packet cannot be trusted on
+    its age. The compiler and every reader derive these fields here.
+    """
+    kind = str(packet.get("kind") or "")
+    status = str(packet.get("status") or "")
+    last_verified = packet.get("last_verified")
+    freshness = _freshness(last_verified, settings)
+    evidence_state = packet.get("evidence_state")
+    gaps = [gap for gap in packet.get("gaps") or [] if not _is_age_gap(gap)]
+    if (
+        evidence_state == "missing"
+        and not packet.get("evidence")
+        and "evidence" not in REQUIRED_SECTIONS.get(kind, {"evidence": ""})
+    ):
+        evidence_state = "not_required"
+        gaps = [gap for gap in gaps if gap != "evidence not provided"]
+    age_gap = _age_gap(kind, status, last_verified, _pending_age_days(metadata), settings)
+    if age_gap:
+        gaps.insert(0, age_gap)
+    required = (
+        packet.get("schema_health") != "complete"
+        or status == "pending"
+        or evidence_state == "missing"
+        or freshness == "unknown"
+        or (freshness == "stale" and kind in _staleness_kinds(settings))
+        or bool(packet.get("verification_reasons"))
+    )
+    return {
+        **packet,
+        "freshness_state": freshness,
+        "evidence_state": evidence_state,
+        "verification_required": required,
+        "needs_verification": required,
+        "gaps": gaps,
+    }
+
+
 def _normalise_kind(value: Any, sections: dict[str, str]) -> tuple[str, bool]:
     raw = str(value or "").strip().lower()
     if raw in NOTE_KINDS:
@@ -377,10 +539,7 @@ def _document_title(markdown: str) -> str:
 def _normalise_path_prefix(path_prefix: str | None) -> str:
     if not path_prefix:
         return ""
-    normalized = str(path_prefix).replace("\\", "/").strip().strip("/")
-    if normalized.endswith(".md"):
-        return normalized
-    return normalized
+    return _without_note_uri(str(path_prefix)).replace("\\", "/").strip().strip("/")
 
 
 def _path_within_scope(source_file: str, scope: str) -> bool:
@@ -392,9 +551,86 @@ def _path_within_scope(source_file: str, scope: str) -> bool:
     return normalized == scope or normalized.startswith(f"{scope}/")
 
 
+def _without_note_uri(path: str) -> str:
+    """Accept a note's resource URI wherever its path is expected."""
+    stripped = path.strip()
+    return unquote(stripped[len(NOTE_URI_PREFIX):]) if stripped.startswith(NOTE_URI_PREFIX) else path
+
+
 def _slugify_note_title(title: str) -> str:
-    slug = re.sub(r"[^a-z0-9]+", "-", str(title or "").strip().lower()).strip("-")
+    text = unicodedata.normalize("NFC", str(title or "")).lower()
+    slug = re.sub(r"[\W_]+", "-", text).strip("-")
+    slug = slug.encode("utf-8")[:_MAX_SLUG_BYTES].decode("utf-8", errors="ignore").strip("-")
+    if _RESERVED_NAMES.fullmatch(slug):
+        slug += "-note"
     return slug or "capture"
+
+
+def _yaml_scalar(value: Any) -> str:
+    """One line of text as YAML, quoted only where YAML would read something else."""
+    text = " ".join(str(value).split())
+    return yaml.safe_dump([text], default_flow_style=True, allow_unicode=True, width=float("inf")).strip()[1:-1]
+
+
+def _text_keys(value: Any) -> Any:
+    """Nested mappings with text keys, as JSON needs them; YAML allows any key."""
+    if isinstance(value, dict):
+        return {key if isinstance(key, str) else str(key): _text_keys(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_text_keys(item) for item in value]
+    return value
+
+
+def _require_portable_path(rel_path: str) -> None:
+    """Refuse to create a note that git or another operating system cannot hold."""
+    for name in PurePosixPath(rel_path).parts:
+        if re.search(r"[\x00-\x1f\x7f:]", name):
+            raise ValueError("path must not contain ':' or control characters")
+        if name.endswith((".", " ")):
+            raise ValueError("path segments must not end with a dot or a space")
+        if _RESERVED_NAMES.fullmatch(name):
+            raise ValueError(f"path uses a name reserved by Windows: {name}")
+        if len(name.encode("utf-8")) > _MAX_NAME_BYTES:
+            raise ValueError(f"path segments must be at most {_MAX_NAME_BYTES} bytes")
+
+
+def _on_disk_path(root: Path, rel_path: Path) -> Path:
+    """``root / rel_path`` with the names the folders list.
+
+    On a case-insensitive folder (also when mounted into a Linux container) a
+    note opens under any spelling, but links, relations and the index know one.
+    """
+    current = root
+    for position, name in enumerate(rel_path.parts):
+        candidate = current / name
+        if not candidate.exists():
+            return candidate.joinpath(*rel_path.parts[position + 1 :])
+        names = os.listdir(current)
+        if name not in names:
+            def folded(value: str) -> str:
+                return unicodedata.normalize("NFC", value).casefold()
+
+            same = [n for n in names if folded(n) == folded(name)] or [
+                n for n in names if os.path.samefile(current / n, candidate)
+            ]
+            candidate = current / same[0] if same else candidate
+        current = candidate
+    return current
+
+
+def _hiding_host_paths(method: Callable[..., Any]) -> Callable[..., Any]:
+    """Drop the file name from OS errors: it is a path inside the container."""
+
+    @functools.wraps(method)
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        try:
+            return method(*args, **kwargs)
+        except OSError as error:
+            if error.filename is None:
+                raise
+            raise OSError(error.errno, error.strerror) from error
+
+    return wrapper
 
 
 def _missing_wiki_links(links: list[str], indexed_paths: set[str]) -> list[str]:
@@ -407,7 +643,8 @@ def _missing_wiki_links(links: list[str], indexed_paths: set[str]) -> list[str]:
         candidates = {normalized}
         if not normalized.endswith(".md"):
             candidates.add(f"{normalized}.md")
-        candidates.add(str(Path(normalized).with_suffix("")).replace("\\", "/"))
+        if PurePosixPath(normalized).name:
+            candidates.add(str(PurePosixPath(normalized).with_suffix("")))
         if not any(candidate in indexed_paths or candidate in indexed_stems for candidate in candidates):
             missing.append(link)
     return missing
@@ -415,6 +652,21 @@ def _missing_wiki_links(links: list[str], indexed_paths: set[str]) -> list[str]:
 
 # State fields that reach the packet; head and changed_anchors do not.
 _PACKET_STATE_KEYS = ("has_block", "valid", "baseline", "result", "by", "reasons")
+_DELETE_BATCH = 500
+
+
+@dataclass
+class _IndexEntry:
+    """What one note contributes to an indexing pass."""
+
+    record: dict[str, Any]
+    ids: list[str] = field(default_factory=list)
+    texts: list[str] = field(default_factory=list)
+    metadatas: list[dict[str, Any]] = field(default_factory=list)
+    # The text is the one already indexed: ``ids`` keep their vectors.
+    vectors_kept: bool = False
+    # Nothing that readers see changed.
+    unchanged: bool = False
 
 
 class KnowledgeIndex:
@@ -437,6 +689,9 @@ class KnowledgeIndex:
         self._graph_cache: tuple[str, dict[str, Any]] | None = None
         self._graph_lock = threading.Lock()
         self._queue_cache: tuple[tuple[str, date], dict[str, Any]] | None = None
+        self._diff_cache: dict[tuple[str, str], dict[str, str]] = {}
+        self._invalid_notes: dict[str, str] = {}
+        self._unreadable_notes: set[str] = set()
         self.reranker = load_reranker(settings)
 
     def _upgrade_store_if_needed(self) -> None:
@@ -469,15 +724,11 @@ class KnowledgeIndex:
     def _quarantine_damaged_store(self, error: Exception) -> None:
         """Set aside an unreadable index.db so the normal upgrade path rebuilds it."""
         self.store.close()
-        suffix = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-        moved = [
-            _quarantine(self.settings.kb_root / name, suffix)
-            for name in _INDEX_DATABASE_FILES
-        ]
+        moved = quarantine_files(self.settings.kb_root, _INDEX_DATABASE_FILES)
         LOGGER.warning(
             "index.db is unreadable (%s); quarantined %s and rebuilding",
             error,
-            ", ".join(str(path) for path in moved if path is not None),
+            ", ".join(map(str, moved)),
         )
         self.store = IndexStore(self.settings.kb_root / "index.db")
 
@@ -492,7 +743,53 @@ class KnowledgeIndex:
             repository_root,
             int(getattr(self.settings, "evidence_max_anchors", 12)),
             repository_root / self.settings.wiki_root.name,
+            self._diff_cache,
         )
+
+    def invalid_notes(self) -> dict[str, str]:
+        """Notes that search lacks or has in an older text, as {relative path: reason}."""
+        return dict(self._invalid_notes)
+
+    def unreadable_notes(self) -> set[str]:
+        """The invalid notes that only have to be tried again, by relative path."""
+        return set(self._unreadable_notes)
+
+    def _read_note(self, rel: str) -> str:
+        """A note's text without a byte order mark; FileNotFoundError when it is gone."""
+        try:
+            return (self.settings.wiki_root / PurePosixPath(rel)).read_text(encoding="utf-8-sig")
+        except FileNotFoundError:
+            raise
+        except UnicodeDecodeError as error:
+            raise InvalidNoteError(
+                "unreadable_note", f"not valid UTF-8 text: byte 0x{error.object[error.start]:02x}"
+            ) from error
+        except OSError as error:
+            if error.errno in _EXHAUSTED - {errno.EAGAIN, errno.EIO}:
+                raise
+            raise UnavailableNoteError(error) from error
+
+    @staticmethod
+    def _parse_note(raw: str) -> tuple[dict[str, Any], str]:
+        """Metadata and body. Any failure here is about this one note."""
+        try:
+            parsed = frontmatter.loads(raw)
+            return _text_keys(parsed.metadata), parsed.content
+        except RecursionError as error:
+            reason = "nested too deeply"
+            cause: Exception = error
+        except yaml.MarkedYAMLError as error:
+            # Marks count from the opening fence, which is line 1 of the note.
+            mark = error.problem_mark
+            reason = (f"line {mark.line + 1}: " if mark else "") + (error.problem or "invalid YAML")
+            cause = error
+        except TypeError as error:
+            reason = "keys must be text other than 'content' and 'handler'"
+            cause = error
+        except Exception as error:
+            reason = str(error)
+            cause = error
+        raise InvalidNoteError("invalid_frontmatter", f"invalid frontmatter: {reason}") from cause
 
     @staticmethod
     def _verification_state(
@@ -556,10 +853,12 @@ class KnowledgeIndex:
         self,
         manifest: dict[str, Any],
         lexical_updates: dict[str, list[tuple[str, str, str]]] | None = None,
+        still_unfinished: set[str] | None = None,
     ) -> None:
         self.store.write_manifest(
             {key: value for key, value in manifest.items() if key != "revision"},
             lexical_updates,
+            still_unfinished,
         )
 
     def index_revision(self) -> str:
@@ -600,11 +899,11 @@ class KnowledgeIndex:
             value = value.strip()
             if not value:
                 return
-            bounded_value = self.provider.truncate_to_tokens(value, max_value_tokens)
+            bounded_value = self._tokenizer("truncate_to_tokens", value, max_value_tokens)
             if not bounded_value:
                 return
             candidate = "\n".join([*lines, f"{label}: {bounded_value}"])
-            if self.provider.token_count(candidate) <= token_budget:
+            if self._tokenizer("token_count", candidate) <= token_budget:
                 lines.append(f"{label}: {bounded_value}")
                 return
 
@@ -612,9 +911,9 @@ class KnowledgeIndex:
             accepted = ""
             while low <= high:
                 midpoint = (low + high) // 2
-                truncated = self.provider.truncate_to_tokens(value, midpoint)
+                truncated = self._tokenizer("truncate_to_tokens", value, midpoint)
                 candidate = "\n".join([*lines, f"{label}: {truncated}"])
-                if truncated and self.provider.token_count(candidate) <= token_budget:
+                if truncated and self._tokenizer("token_count", candidate) <= token_budget:
                     accepted = truncated
                     low = midpoint + 1
                 else:
@@ -645,9 +944,9 @@ class KnowledgeIndex:
         append_line("Context", context, 40)
 
         document = "\n".join(lines)
-        if self.provider.token_count(document) > token_budget:
+        if self._tokenizer("token_count", document) > token_budget:
             raise ValueError(
-                f"packet embedding document exceeds token budget: {self.provider.token_count(document)} > {token_budget}"
+                f"packet embedding document exceeds token budget: {self._tokenizer('token_count', document)} > {token_budget}"
             )
         return document
 
@@ -697,12 +996,6 @@ class KnowledgeIndex:
             return None
 
         last_verified = _normalise_date(metadata.get("last_verified"))
-        verified_date = _parse_last_verified(last_verified)
-        stale = verified_date is not None and verified_date < date.today() - timedelta(days=self.settings.staleness_days)
-        # Age is reported for every note but only warns where silent aging misleads.
-        age_sensitive = kind in _staleness_kinds(self.settings)
-        pending_age_days = _pending_age_days(metadata)
-
         gaps: list[str] = []
         schema_issues: list[str] = []
         if not explicit_kind:
@@ -719,19 +1012,6 @@ class KnowledgeIndex:
         elif note_status not in NOTE_STATUSES:
             schema_issues.append(f"invalid status frontmatter: {note_status}")
         gaps.extend(schema_issues)
-        is_pending = note_status == "pending"
-        if is_pending:
-            pending_max_days = int(getattr(self.settings, "pending_max_days", 7))
-            if pending_age_days is not None and pending_age_days > pending_max_days:
-                gaps.append(
-                    f"pending for {pending_age_days} days; verify and promote or delete it"
-                )
-            else:
-                gaps.append("pending candidate; not verified")
-        elif not last_verified:
-            gaps.append("missing last_verified")
-        elif stale and age_sensitive:
-            gaps.append("last_verified exceeds staleness threshold")
         if evidence_report.state == "missing":
             gaps.append("evidence not provided")
             if evidence_report.missing_targets:
@@ -755,16 +1035,6 @@ class KnowledgeIndex:
 
         verification_reasons = list((verification_state or {}).get("reasons", []))
         schema_health = "complete" if not schema_issues else "incomplete"
-        freshness_state = "unknown" if verified_date is None else ("stale" if stale else "current")
-        evidence_state = evidence_report.state
-        verification_required = (
-            schema_health != "complete"
-            or is_pending
-            or evidence_state == "missing"
-            or freshness_state == "unknown"
-            or (freshness_state == "stale" and age_sensitive)
-            or bool(verification_reasons)
-        )
 
         # Resolved anchor provenance lets agents cite the exact repository file,
         # symbol/locator, and its current trust state instead of re-deriving it.
@@ -839,12 +1109,9 @@ class KnowledgeIndex:
             "rationale": rationale,
             "consequences": consequences,
             "schema_health": schema_health,
-            "freshness_state": freshness_state,
-            "evidence_state": evidence_state,
+            "evidence_state": evidence_report.state,
             "source": rel,
             "last_verified": last_verified,
-            "verification_required": verification_required,
-            "needs_verification": verification_required,
             "verification_reasons": verification_reasons,
             "applies_to": applies_to,
             "do": do_items,
@@ -874,6 +1141,7 @@ class KnowledgeIndex:
             "eliminated_approaches": eliminated_approaches,
             "scope_and_completeness": scope_and_completeness,
         }
+        packet = _with_current_trust(packet, metadata, self.settings)
 
         index_text = self._build_packet_embedding_document(
             rel=rel,
@@ -900,16 +1168,16 @@ class KnowledgeIndex:
             kind=kind,
             rule=rule,
             schema_health=schema_health,
-            freshness_state=freshness_state,
-            evidence_state=evidence_state,
+            freshness_state=packet["freshness_state"],
+            evidence_state=packet["evidence_state"],
             source=rel,
             last_verified=last_verified,
-            verification_required=verification_required,
+            verification_required=packet["verification_required"],
             applies_to=applies_to,
             do=do_items,
             do_not=do_not_items,
             evidence=evidence_items,
-            gaps=gaps,
+            gaps=packet["gaps"],
             metadata={**semantic_metadata, "context_packet": packet},
             index_text=index_text,
             verification_reasons=verification_reasons,
@@ -923,36 +1191,55 @@ class KnowledgeIndex:
         max_note_lines = max(1, int(getattr(self.settings, "note_max_lines", DEFAULT_NOTE_MAX_LINES)))
 
         evidence_inspector = self._new_evidence_inspector()
-        for rel_path in relative_md_paths(self.settings.wiki_root):
-            rel = str(rel_path).replace("\\", "/")
-            raw = (self.settings.wiki_root / rel_path).read_text(encoding="utf-8")
+        invalid: dict[str, InvalidNoteError] = {}
+        for rel in sorted(indexed_paths):
+            try:
+                raw = self._read_note(rel)
+            except FileNotFoundError:
+                continue  # deleted since the listing
+            except InvalidNoteError as error:
+                invalid[rel] = error
+                continue
+            try:
+                metadata, body = self._checked_note(rel, raw)
+                sections = parse_semantic_sections(body)
+                previous_snapshot = manifest_files.get(rel, {}).get("evidence_snapshot", {})
+                evidence_report = evidence_inspector.inspect(
+                    _list_items(sections.get("evidence", "")),
+                    previous_snapshot,
+                )
+                kind, explicit_kind = _normalise_kind(metadata.get("kind"), sections)
+                links = extract_links(body)
+                broken_links = _missing_wiki_links(links, indexed_paths)
+                verification_state, verification_problems = self._verification_state(
+                    metadata, evidence_report, evidence_inspector
+                )
+                packet = self.compile_context_packet(rel, metadata, body, evidence_report, verification_state)
+            except Exception as error:
+                problem = self._problem_of_note(error)
+                if problem is None:
+                    raise
+                invalid[rel] = problem
+                continue
             line_count = len(raw.splitlines())
-            parsed = frontmatter.loads(raw)
-            body = parsed.content
-            sections = parse_semantic_sections(body)
-            previous_snapshot = manifest_files.get(rel, {}).get("evidence_snapshot", {})
-            evidence_report = evidence_inspector.inspect(
-                _list_items(sections.get("evidence", "")),
-                previous_snapshot,
-            )
-            kind, explicit_kind = _normalise_kind(parsed.metadata.get("kind"), sections)
-            links = extract_links(body)
-            note_id = str(parsed.metadata.get("id", "") or "").strip()
+            note_id = str(metadata.get("id", "") or "").strip()
             if note_id:
                 id_counts[note_id] = id_counts.get(note_id, 0) + 1
             records.append(
                 {
                     "source_file": rel,
                     "line_count": line_count,
-                    "metadata": parsed.metadata,
-                    "body": body,
+                    "metadata": metadata,
                     "sections": sections,
                     "kind": kind,
                     "explicit_kind": explicit_kind,
                     "note_id": note_id,
                     "links": links,
-                    "broken_links": _missing_wiki_links(links, indexed_paths),
+                    "broken_links": broken_links,
                     "evidence_report": evidence_report,
+                    "verification_state": verification_state,
+                    "verification_problems": verification_problems,
+                    "packet": packet,
                 }
             )
 
@@ -983,16 +1270,9 @@ class KnowledgeIndex:
             sections = record["sections"]
             kind = str(record["kind"])
             evidence_report = record["evidence_report"]
-            verification_state, verification_problems = self._verification_state(
-                metadata, evidence_report, evidence_inspector
-            )
-            packet = self.compile_context_packet(
-                record["source_file"],
-                metadata,
-                record["body"],
-                evidence_report,
-                verification_state,
-            )
+            verification_state = record["verification_state"]
+            verification_problems = record["verification_problems"]
+            packet = record["packet"]
             missing_sections = [
                 section_label
                 for section_key, section_label in REQUIRED_SECTIONS[kind].items()
@@ -1161,6 +1441,52 @@ class KnowledgeIndex:
                 }
             )
 
+        for rel, error in invalid.items():
+            files_with_issues += 1
+            files_with_errors += 1
+            issue_count += 1
+            by_severity["error"] += 1
+            files.append(
+                {
+                    "source_file": _readable_path(rel),
+                    "line_count": 0,
+                    "note_id": "",
+                    "kind": "",
+                    "explicit_kind": False,
+                    "status": "",
+                    "last_verified": None,
+                    "packet_compiled": False,
+                    "schema_health": "incomplete",
+                    "freshness_state": "unknown",
+                    "evidence_state": "missing",
+                    "verification_required": True,
+                    "needs_verification": True,
+                    "verification_reasons": [],
+                    "gaps": ["packet not compiled"],
+                    "missing_sections": [],
+                    "capability_specification": False,
+                    "missing_capability_sections": [],
+                    "links": [],
+                    "broken_links": [],
+                    "relations": [],
+                    "broken_relations": [],
+                    "evidence_summary": declared_evidence_report([]).summary(),
+                    "evidence_anchors": [],
+                    "issues": [
+                        {
+                            "severity": "error",
+                            "code": error.code,
+                            "message": (
+                                f"{_readable_path(rel)} is {error}"
+                                if isinstance(error, UnavailableNoteError)
+                                else f"{_readable_path(rel)} is not indexed: {error}"
+                            ),
+                        }
+                    ],
+                }
+            )
+        files.sort(key=lambda entry: entry["source_file"])
+
         return {
             "schema_version": INDEX_SCHEMA_VERSION,
             "generated_utc": datetime.now(timezone.utc).isoformat(),
@@ -1270,7 +1596,8 @@ class KnowledgeIndex:
         cancel_event: threading.Event | None = None,
         progress_callback: Callable[[int, int], None] | None = None,
     ) -> dict[str, int]:
-        normalized = {path.replace("\\", "/") for path in rel_paths}
+        # Also finish what an interrupted pass started.
+        normalized = {path.replace("\\", "/") for path in rel_paths} | self.store.unfinished_paths()
         manifest = self._read_manifest()
         files = manifest.get("files", {})
         # Older manifests do not contain enough dependency information for
@@ -1323,6 +1650,189 @@ class KnowledgeIndex:
             progress_callback=progress_callback,
         )
 
+    def _packet_metadata(self, rel: str, metadata: dict[str, Any], packet: ContextPacket) -> dict[str, Any]:
+        return {
+            "source_file": rel,
+            "chunk_id": "packet",
+            "record_type": "packet",
+            "section_rank": SECTION_PRIORITY["packet"],
+            "note_status": str(metadata.get("status", "") or "").strip().lower(),
+            "context_packet": json.dumps(
+                packet.metadata["context_packet"],
+                default=self._json_default,
+            ),
+        }
+
+    def _problem_of_note(self, error: Exception) -> InvalidNoteError | None:
+        repository_root = getattr(self.settings, "repository_root", self.settings.wiki_root.parent)
+        return _note_problem(error, (self.settings.wiki_root, repository_root))
+
+    def _checked_note(self, rel: str, raw: str) -> tuple[dict[str, Any], str]:
+        """Metadata and body of a note that can be stored: as JSON, under its own name."""
+        rel.encode("utf-8")
+        metadata, body = self._parse_note(raw)
+        json.dumps(metadata, default=self._json_default)
+        return metadata, body
+
+    def _tokenizer(self, operation: str, *args: Any) -> Any:
+        try:
+            return getattr(self.provider, operation)(*args)
+        except Exception as error:
+            raise EmbeddingModelError(f"tokenizer failed: {error}") from error
+
+    def _index_entry(
+        self, rel: str, raw: str, old: dict[str, Any] | None, evidence_inspector: EvidenceInspector
+    ) -> _IndexEntry:
+        """Work out what the index needs for one note.
+
+        Uses nothing that is shared but the tokenizer, so that ``_note_problem``
+        can tell a failure of the note from a failure of the service.
+        """
+        digest = sha256_text(raw)
+        same_text = bool(
+            old and old.get("hash") == digest and old.get("schema_version") == INDEX_SCHEMA_VERSION
+        )
+        if same_text:
+            cached_evidence = old.get("evidence_items")
+            if cached_evidence is not None:
+                evidence_report = evidence_inspector.inspect(
+                    list(cached_evidence),
+                    old.get("evidence_snapshot", {}),
+                    verification_updated=False,
+                )
+                cached_state, _ = self._verification_state(
+                    old.get("frontmatter", {}), evidence_report, evidence_inspector
+                )
+                old_state = old.get("verification_state") or {}
+                if (
+                    old.get("evidence_snapshot", {}) == evidence_report.snapshot
+                    and all(
+                        old_state.get(key) == cached_state[key]
+                        for key in _PACKET_STATE_KEYS
+                    )
+                ):
+                    # Only head/changed_anchors moved: the packet is unchanged,
+                    # so refresh the stored state without re-embedding.
+                    if old_state.get("changed_anchors") != cached_state["changed_anchors"]:
+                        old = {**old, "verification_state": cached_state}
+                    return _IndexEntry(old, unchanged=True)
+
+        metadata, body = self._checked_note(rel, raw)
+        sections = parse_semantic_sections(body)
+        evidence_items = _list_items(sections.get("evidence", ""))
+        previous_evidence_snapshot = old.get("evidence_snapshot", {}) if old else {}
+        previous_verified = _normalise_date(old.get("frontmatter", {}).get("last_verified")) if old else None
+        current_verified = _normalise_date(metadata.get("last_verified"))
+        evidence_report = evidence_inspector.inspect(
+            evidence_items,
+            previous_evidence_snapshot,
+            verification_updated=bool(old and current_verified != previous_verified),
+        )
+
+        verification_state, _ = self._verification_state(metadata, evidence_report, evidence_inspector)
+        doc_record = {
+            "hash": digest,
+            "schema_version": INDEX_SCHEMA_VERSION,
+            # Normalised (inferred from sections when absent), as packets use it.
+            "kind": _normalise_kind(metadata.get("kind"), sections)[0],
+            "links": extract_links(body),
+            "frontmatter": metadata,
+            "chunk_ids": [],
+            "evidence_snapshot": evidence_report.snapshot,
+            "evidence_summary": evidence_report.summary(),
+            "evidence_items": evidence_items,
+            "verification_state": verification_state,
+        }
+
+        packet = self.compile_context_packet(
+            rel, metadata, body, evidence_report, verification_state
+        )
+        packet_texts = [packet.index_text] if packet else []
+        packet_ids = [f"{rel}::packet::0"] if packet else []
+        packet_metadatas = [self._packet_metadata(rel, metadata, packet)] if packet else []
+        if same_text and set(packet_ids) <= set(old.get("chunk_ids", [])):
+            # Evidence or verification moved, the text did not: its vectors and
+            # keyword rows still hold, only the packet has news.
+            doc_record["chunk_ids"] = old["chunk_ids"]
+            return _IndexEntry(doc_record, packet_ids, [], packet_metadatas, vectors_kept=True)
+
+        raw_chunks = markdown_chunks(
+            body,
+            token_budget=min(self.settings.chunk_tokens, self.provider.max_input_tokens),
+            token_count=functools.partial(self._tokenizer, "token_count"),
+            split_to_token_windows=functools.partial(self._tokenizer, "split_to_token_windows"),
+        )
+        chunk_texts = [chunk.text for chunk in raw_chunks]
+        for text in [*packet_texts, *chunk_texts]:
+            text.encode("utf-8")  # YAML can spell characters that no database takes
+        chunk_ids = [f"{rel}::chunk::{idx}" for idx in range(len(chunk_texts))]
+        chunk_metadatas = [
+            {
+                "source_file": rel,
+                "chunk_id": idx,
+                "content_hash": digest,
+                "record_type": "chunk",
+                "section_rank": SECTION_PRIORITY["raw"],
+                "note_status": str(metadata.get("status", "") or "").strip().lower(),
+                "heading_path": " > ".join(chunk.heading_path),
+                "section_id": chunk.section_id,
+            }
+            for idx, chunk in enumerate(raw_chunks)
+        ]
+        doc_record["chunk_ids"] = packet_ids + chunk_ids
+        return _IndexEntry(
+            doc_record,
+            packet_ids + chunk_ids,
+            packet_texts + chunk_texts,
+            packet_metadatas + chunk_metadatas,
+        )
+
+    def _delete_vectors(self, sources: list[str]) -> None:
+        # By note rather than by id: an interrupted pass can leave ids that no
+        # manifest names, and Chroma's add() ignores an id it already holds.
+        for start in range(0, len(sources), _DELETE_BATCH):
+            self.collection.delete(where={"source_file": {"$in": sources[start : start + _DELETE_BATCH]}})
+
+    def _store_vectors(
+        self,
+        entries: dict[str, _IndexEntry],
+        removed_paths: set[str],
+        cancel_event: threading.Event | None,
+    ) -> None:
+        kept = [entry for entry in entries.values() if entry.vectors_kept and entry.ids]
+        embedded = {rel: entry for rel, entry in entries.items() if not entry.vectors_kept}
+        self._delete_vectors(sorted(removed_paths | {rel for rel, entry in embedded.items() if not entry.ids}))
+        for start in range(0, len(kept), _DELETE_BATCH):
+            batch = kept[start : start + _DELETE_BATCH]
+            self.collection.update(
+                ids=[record_id for entry in batch for record_id in entry.ids],
+                metadatas=[metadata for entry in batch for metadata in entry.metadatas],
+            )
+
+        rows = [
+            (rel, record_id, text, metadata)
+            for rel, entry in embedded.items()
+            for record_id, text, metadata in zip(entry.ids, entry.texts, entry.metadatas)
+        ]
+        batch_size = int(getattr(self.settings, "embedding_batch_size", 64))
+        replaced: set[str] = set()
+        for start in range(0, len(rows), batch_size):
+            if cancel_event and cancel_event.is_set():
+                raise RuntimeError("indexing cancelled")
+            batch = rows[start : start + batch_size]
+            texts = [text for _, _, text, _ in batch]
+            vectors = self.provider.embed(texts)
+            # Old vectors stay searchable until their replacement is ready.
+            sources = sorted({rel for rel, _, _, _ in batch} - replaced)
+            self._delete_vectors(sources)
+            replaced.update(sources)
+            self.collection.add(
+                ids=[record_id for _, record_id, _, _ in batch],
+                embeddings=vectors,
+                documents=texts,
+                metadatas=[metadata for _, _, _, metadata in batch],
+            )
+
     def _reindex_unlocked(
         self,
         *,
@@ -1330,196 +1840,89 @@ class KnowledgeIndex:
         cancel_event: threading.Event | None = None,
         progress_callback: Callable[[int, int], None] | None = None,
     ) -> dict[str, int]:
+        """Bring the index up to date with the files.
+
+        A note that cannot be parsed or indexed is skipped and loses its entry; one
+        that cannot be read for now keeps it and is named by ``unreadable_notes``.
+        Neither stops the others. Any other failure leaves the manifest as it was
+        and the touched notes marked, so the next pass redoes exactly those.
+        """
+        unfinished = self.store.unfinished_paths()
         manifest = self._read_manifest()
         prev = manifest.get("files", {})
         current: dict[str, Any] = dict(prev) if target_paths is not None else {}
-        changed = 0
-        removed = 0
-        removed_paths: set[str] = set()
         evidence_inspector = self._new_evidence_inspector()
 
         all_paths = [str(path).replace("\\", "/") for path in relative_md_paths(self.settings.wiki_root)]
         indexed_paths = set(all_paths)
         paths_to_visit = all_paths if target_paths is None else sorted(target_paths & indexed_paths)
-        paths_to_remove = (
-            set(prev) - indexed_paths if target_paths is None else target_paths - indexed_paths
+        removed_paths = (
+            (set(prev) | unfinished) - indexed_paths if target_paths is None else target_paths - indexed_paths
         )
-        total_work = len(paths_to_visit) + len(paths_to_remove)
-        processed = 0
+        total_work = len(paths_to_visit) + len(removed_paths)
+        processed = len(removed_paths)
         if progress_callback:
-            progress_callback(processed, total_work)
+            progress_callback(0, total_work)
 
-        for prev_path in sorted(paths_to_remove):
-            if cancel_event and cancel_event.is_set():
-                raise RuntimeError("indexing cancelled")
-            ids = prev.get(prev_path, {}).get("chunk_ids", [])
-            if ids:
-                self.collection.delete(ids=ids)
-            current.pop(prev_path, None)
-            removed_paths.add(prev_path)
-            removed += 1
-            processed += 1
-            if progress_callback:
-                progress_callback(processed, total_work)
-
-        pending: list[tuple[str, dict[str, Any], list[str], list[str], list[dict[str, Any]]]] = []
+        entries: dict[str, _IndexEntry] = {}
+        # A targeted pass learns nothing about the other notes.
+        known = set() if target_paths is None else {_readable_path(rel) for rel in indexed_paths - target_paths}
+        invalid = {rel: reason for rel, reason in self._invalid_notes.items() if rel in known}
+        unreadable = self._unreadable_notes & known
         for rel in paths_to_visit:
             if cancel_event and cancel_event.is_set():
                 raise RuntimeError("indexing cancelled")
-            full = self.settings.wiki_root / PurePosixPath(rel)
+            old = prev.get(rel)
+            entry: _IndexEntry | None = None
+            problem: InvalidNoteError | None = None
             try:
-                raw = full.read_text(encoding="utf-8")
+                raw = self._read_note(rel)
             except FileNotFoundError:
                 # A concurrent delete/rename may remove a path after the scan.
                 # Treat it as removed; the queued targeted request will reconcile
                 # any other dependency changes.
-                old = prev.get(rel)
-                ids = old.get("chunk_ids", []) if old else []
-                if ids:
-                    self.collection.delete(ids=ids)
-                current.pop(rel, None)
                 removed_paths.add(rel)
-                removed += 1
-                processed += 1
-                if progress_callback:
-                    progress_callback(processed, total_work)
-                continue
-            digest = sha256_text(raw)
-            old = prev.get(rel)
-            if old and old.get("hash") == digest and old.get("schema_version") == INDEX_SCHEMA_VERSION:
-                cached_evidence = old.get("evidence_items")
-                if cached_evidence is not None:
-                    evidence_report = evidence_inspector.inspect(
-                        list(cached_evidence),
-                        old.get("evidence_snapshot", {}),
-                        verification_updated=False,
+            except InvalidNoteError as error:
+                problem = error
+            else:
+                try:
+                    # The manifest cannot vouch for the vectors of an unfinished note.
+                    entry = self._index_entry(
+                        rel, raw, {**old, "hash": ""} if old and rel in unfinished else old, evidence_inspector
                     )
-                    cached_state, _ = self._verification_state(
-                        old.get("frontmatter", {}), evidence_report, evidence_inspector
-                    )
-                    old_state = old.get("verification_state") or {}
-                    if (
-                        old.get("evidence_snapshot", {}) == evidence_report.snapshot
-                        and all(
-                            old_state.get(key) == cached_state[key]
-                            for key in _PACKET_STATE_KEYS
-                        )
-                    ):
-                        # Only head/changed_anchors moved: the packet is unchanged,
-                        # so refresh the stored state without re-embedding.
-                        if old_state.get("changed_anchors") != cached_state["changed_anchors"]:
-                            old = {**old, "verification_state": cached_state}
-                        current[rel] = old
-                        processed += 1
-                        if progress_callback:
-                            progress_callback(processed, total_work)
-                        continue
-
-            parsed = frontmatter.loads(raw)
-            body = parsed.content
-            sections = parse_semantic_sections(body)
-            evidence_items = _list_items(sections.get("evidence", ""))
-            previous_evidence_snapshot = old.get("evidence_snapshot", {}) if old else {}
-            previous_verified = _normalise_date(old.get("frontmatter", {}).get("last_verified")) if old else None
-            current_verified = _normalise_date(parsed.metadata.get("last_verified"))
-            evidence_report = evidence_inspector.inspect(
-                evidence_items,
-                previous_evidence_snapshot,
-                verification_updated=bool(old and current_verified != previous_verified),
-            )
-
-            verification_state, _ = self._verification_state(
-                parsed.metadata, evidence_report, evidence_inspector
-            )
-            doc_record = {
-                "hash": digest,
-                "schema_version": INDEX_SCHEMA_VERSION,
-                # Normalised (inferred from sections when absent), as packets use it.
-                "kind": _normalise_kind(parsed.metadata.get("kind"), sections)[0],
-                "links": extract_links(body),
-                "frontmatter": parsed.metadata,
-                "chunk_ids": [],
-                "evidence_snapshot": evidence_report.snapshot,
-                "evidence_summary": evidence_report.summary(),
-                "evidence_items": evidence_items,
-                "verification_state": verification_state,
-            }
-
-            if old and old.get("chunk_ids"):
-                self.collection.delete(ids=old["chunk_ids"])
-
-            packet = self.compile_context_packet(
-                rel, parsed.metadata, body, evidence_report, verification_state
-            )
-            packet_texts = [packet.index_text] if packet else []
-            packet_ids = [f"{rel}::packet::0"] if packet else []
-            packet_metadatas = []
-            if packet:
-                packet_metadatas.append(
-                    {
-                        "source_file": rel,
-                        "chunk_id": "packet",
-                        "record_type": "packet",
-                        "section_rank": SECTION_PRIORITY["packet"],
-                        "note_status": str(parsed.metadata.get("status", "") or "").strip().lower(),
-                        "context_packet": json.dumps(
-                            packet.metadata["context_packet"],
-                            default=self._json_default,
-                        ),
-                    }
-                )
-
-            raw_chunks = markdown_chunks(
-                body,
-                token_budget=min(self.settings.chunk_tokens, self.provider.max_input_tokens),
-                token_count=self.provider.token_count,
-                split_to_token_windows=self.provider.split_to_token_windows,
-            )
-            chunk_texts = [chunk.text for chunk in raw_chunks]
-            chunk_ids = [f"{rel}::chunk::{idx}" for idx in range(len(chunk_texts))]
-            chunk_metadatas = [
-                {
-                    "source_file": rel,
-                    "chunk_id": idx,
-                    "content_hash": digest,
-                    "record_type": "chunk",
-                    "section_rank": SECTION_PRIORITY["raw"],
-                    "note_status": str(parsed.metadata.get("status", "") or "").strip().lower(),
-                    "heading_path": " > ".join(chunk.heading_path),
-                    "section_id": chunk.section_id,
-                }
-                for idx, chunk in enumerate(raw_chunks)
-            ]
-            index_ids = packet_ids + chunk_ids
-            index_texts = packet_texts + chunk_texts
-            index_metadatas = packet_metadatas + chunk_metadatas
-            doc_record["chunk_ids"] = index_ids
-            current[rel] = doc_record
-            pending.append((rel, doc_record, index_ids, index_texts, index_metadatas))
-            changed += 1
+                except Exception as error:
+                    problem = self._problem_of_note(error)
+                    if problem is None:
+                        raise
+                    if problem is not error:
+                        LOGGER.warning("Wiki note %s failed", _readable_path(rel), exc_info=True)
+            if entry is not None:
+                current[rel] = entry.record
+                if not entry.unchanged:
+                    entries[rel] = entry
+            elif isinstance(problem, UnavailableNoteError):
+                unreadable.add(rel)
+                invalid[rel] = str(problem)
+                if old is not None:
+                    current[rel] = old
+                    invalid[rel] += "; search still has its last indexed text"
+                LOGGER.warning("Wiki note %s is %s", rel, invalid[rel])
+            elif problem is not None:
+                shown = _readable_path(rel)
+                invalid[shown] = str(problem)
+                LOGGER.warning("Skipping wiki note %s: %s", shown, problem)
+                removed_paths.add(rel)
             processed += 1
             if progress_callback:
                 progress_callback(processed, total_work)
 
-        flat_ids: list[str] = []
-        flat_texts: list[str] = []
-        flat_metadatas: list[dict[str, Any]] = []
-        for _, _, ids, texts, metadatas in pending:
-            flat_ids.extend(ids)
-            flat_texts.extend(texts)
-            flat_metadatas.extend(metadatas)
-        batch_size = int(getattr(self.settings, "embedding_batch_size", 64))
-        for start in range(0, len(flat_texts), batch_size):
-            if cancel_event and cancel_event.is_set():
-                raise RuntimeError("indexing cancelled")
-            texts = flat_texts[start : start + batch_size]
-            vectors = self.provider.embed(texts)
-            self.collection.add(
-                ids=flat_ids[start : start + batch_size],
-                embeddings=vectors,
-                documents=texts,
-                metadatas=flat_metadatas[start : start + batch_size],
-            )
+        # Only what may have vectors: an invalid note is met again on every pass.
+        removed_paths = {rel for rel in removed_paths if rel in prev or rel in unfinished}
+        for rel in removed_paths:
+            current.pop(rel, None)
+        if entries or removed_paths:
+            self.store.mark_unfinished(unfinished | set(entries) | removed_paths)
+            self._store_vectors(entries, removed_paths, cancel_event)
 
         manifest["files"] = current
         # Keyword rows are built from the texts given to Chroma and committed
@@ -1527,17 +1930,22 @@ class KnowledgeIndex:
         lexical_updates: dict[str, list[tuple[str, str, str]]] = {
             path: [] for path in removed_paths
         }
-        for rel, _, ids, texts, metadatas in pending:
+        for rel, entry in entries.items():
+            if entry.vectors_kept:
+                continue
             lexical_updates[rel] = [
                 (record_id, " ".join(lexical_terms(text)), str(meta.get("note_status", "")))
-                for record_id, text, meta in zip(ids, texts, metadatas)
+                for record_id, text, meta in zip(entry.ids, entry.texts, entry.metadatas)
             ]
-        self._write_manifest(manifest, lexical_updates)
+        self._write_manifest(manifest, lexical_updates, unfinished & unreadable)
+        self._invalid_notes = invalid
+        self._unreadable_notes = unreadable
         # Warm the note graph here, on the worker thread, so readers hit the cache.
         self.graph()
         return {
-            "changed": changed,
-            "removed": removed,
+            "changed": len(entries),
+            "removed": len(removed_paths),
+            "invalid": len(invalid),
             "total_files": len(current),
             "scanned": len(paths_to_visit),
             "mode": "targeted" if target_paths is not None else "full",
@@ -1741,7 +2149,71 @@ class KnowledgeIndex:
             record_type=record_type,
             packet=packet,
             metadata=meta,
+            evidence_changed_penalty=float(
+                getattr(self.settings, "evidence_changed_penalty", EVIDENCE_CHANGED_PENALTY)
+            ),
         )
+
+    def _refresh_packets(self, candidates: list[SearchCandidate]) -> None:
+        """Give every packet the trust fields of today before ranking uses them."""
+        packets = [candidate for candidate in candidates if candidate.packet]
+        if not packets:
+            return
+        records = self.store.note_records({candidate.source_file for candidate in packets})
+        for candidate in packets:
+            metadata = records.get(candidate.source_file, {}).get("frontmatter") or {}
+            candidate.packet = _with_current_trust(candidate.packet, metadata, self.settings)
+
+    def _single_match_counts(self, query_terms: set[str], matched: set[str], text: str) -> bool:
+        """Whether one matched word makes a weak dense hit relevant.
+
+        "Loki setup" must find the note on Loki although it never says "setup";
+        "Kafka setup" must not find a note only because it says "setup".
+        """
+        if query_terms == matched:
+            return True  # the whole query is there
+        return any(
+            not (term in SOFTWARE_WORDS or self.provider.is_ordinary_word(term)) or is_written_as_name(text, term)
+            for term in matched
+        ) or has_similar_word(text, query_terms - matched)
+
+    def _owner_packets(self, ranked: list[SearchCandidate]) -> dict[str, dict[str, Any]]:
+        """The canonical packet of every note in the results, by path."""
+        owners = {c.source_file: c.packet for c in ranked if c.record_type == "packet" and c.packet}
+        missing = sorted({c.source_file for c in ranked} - set(owners))
+        if not missing:
+            return owners
+        fetched = self.collection.get(ids=[f"{rel}::packet::0" for rel in missing], include=["metadatas"])
+        found = [
+            self._candidate_from_metadata(record_id, meta, "")
+            for record_id, meta in zip(fetched.get("ids") or [], fetched.get("metadatas") or [])
+            if isinstance(meta, dict)
+        ]
+        self._refresh_packets(found)
+        owners.update({c.source_file: c.packet for c in found if c.packet})
+        records = self.store.note_records({rel for rel in missing if rel not in owners})
+        for rel in missing:
+            if rel in owners:
+                continue
+            # No packet compiles from this note, as schema_report also says.
+            record = records.get(rel, {})
+            metadata = record.get("frontmatter") or {}
+            owners[rel] = _with_current_trust(
+                {
+                    "source": rel,
+                    "kind": record.get("kind"),
+                    "status": str(metadata.get("status", "") or "").strip(),
+                    "last_verified": _normalise_date(metadata.get("last_verified")),
+                    "schema_health": "incomplete",
+                    "evidence_state": "missing",
+                    "evidence": record.get("evidence_items") or [],
+                    "verification_reasons": list((record.get("verification_state") or {}).get("reasons", [])),
+                    "gaps": ["packet not compiled"],
+                },
+                metadata,
+                self.settings,
+            )
+        return owners
 
     def _rerank_text(self, candidate: SearchCandidate) -> str:
         if candidate.packet:
@@ -1806,31 +2278,10 @@ class KnowledgeIndex:
             source_file = str(meta.get("source_file", ""))
             if scope and not _path_within_scope(source_file, scope):
                 continue
-            record_type = str(meta.get("record_type", "chunk"))
-            try:
-                chunk_idx = int(meta.get("chunk_id", 0))
-            except (TypeError, ValueError):
-                chunk_idx = 0
             doc_text = docs[i] if i < len(docs) else ""
-            if doc_text is None:
-                doc_text = ""
-            packet = None
-            if record_type == "packet":
-                try:
-                    packet_raw = meta.get("context_packet")
-                    packet = json.loads(str(packet_raw)) if packet_raw else None
-                except (TypeError, ValueError, json.JSONDecodeError):
-                    packet = None
-            candidate = SearchCandidate(
-                source_file=source_file,
-                chunk_idx=chunk_idx,
-                semantic_score=score,
-                context=str(doc_text),
-                record_type=record_type,
-                packet=packet,
-                metadata=meta,
-                dense_rank=len(dense_order),
-            )
+            candidate = self._candidate_from_metadata(str(chunk_id), meta, doc_text or "")
+            candidate.semantic_score = score
+            candidate.dense_rank = len(dense_order)
             candidates_by_id[str(chunk_id)] = candidate
             dense_order.append(str(chunk_id))
 
@@ -1849,6 +2300,7 @@ class KnowledgeIndex:
         if not lexical_hits:
             # Dense-only path preserves exact behaviour when the lexical index is
             # empty (e.g. cold corpus) or hybrid retrieval is disabled.
+            self._refresh_packets(list(candidates_by_id.values()))
             ordered = self._order_ranked_candidates(
                 list(candidates_by_id.values()),
                 include_inactive,
@@ -1856,20 +2308,23 @@ class KnowledgeIndex:
             )
         else:
             lexical_min_score = float(getattr(self.settings, "lexical_min_score", 0.35))
+            query_terms = set(lexical_terms(query))
             admitted: list[tuple[int, str, float]] = []
             for lex_rank, (doc_id, norm, matched) in enumerate(lexical_hits):
+                # Scores are relative to the best hit, so the best one is 1.0 however
+                # weak. Only a discriminative match — a rare identifier/code/config
+                # key, or at least two distinct query terms — may count as relevance;
+                # a single shared common word cannot manufacture a match for an
+                # otherwise-negative query.
+                discriminative = len(matched) >= 2 or any(is_identifier_like(term) for term in matched)
                 existing = candidates_by_id.get(doc_id)
                 if existing is not None:
+                    # Dense retrieval found it too, so less is needed.
                     existing.lexical_rank = lex_rank
-                    existing.lexical_score = norm
+                    if discriminative or self._single_match_counts(query_terms, matched, existing.context):
+                        existing.lexical_score = norm
                     continue
-                # A lexical-only hit must clear the score floor and represent a
-                # discriminative match — a rare identifier/code/config key, or at
-                # least two distinct query terms — so a single shared common word
-                # cannot manufacture a match for an otherwise-negative query.
-                if norm < lexical_min_score:
-                    continue
-                if len(matched) < 2 and not any(is_identifier_like(term) for term in matched):
+                if norm < lexical_min_score or not discriminative:
                     continue
                 admitted.append((lex_rank, doc_id, norm))
             if admitted:
@@ -1899,6 +2354,7 @@ class KnowledgeIndex:
                     candidate.lexical_score = norm
                     candidates_by_id[doc_id] = candidate
 
+            self._refresh_packets(list(candidates_by_id.values()))
             rrf_k = int(getattr(self.settings, "rrf_k", 60))
             dense_weight = float(getattr(self.settings, "dense_weight", 1.0))
             lexical_weight = float(getattr(self.settings, "lexical_weight", 1.0))
@@ -1922,6 +2378,7 @@ class KnowledgeIndex:
 
         ordered = self._rerank_pool(query, ordered)
         ranked = self._apply_source_diversity(ordered, k)
+        owners = self._owner_packets(ranked)
 
         if self.settings.merge_adjacent_window <= 0:
             return [
@@ -1933,6 +2390,7 @@ class KnowledgeIndex:
                     record_type=candidate.record_type,
                     context_packet=candidate.packet,
                     metadata=candidate.metadata,
+                    canonical_packet=owners.get(candidate.source_file),
                 )
                 for candidate in ranked
             ]
@@ -1965,6 +2423,7 @@ class KnowledgeIndex:
                         record_type=candidate.record_type,
                         context_packet=candidate.packet,
                         metadata=candidate.metadata,
+                        canonical_packet=owners.get(candidate.source_file),
                     )
                 )
                 continue
@@ -1990,6 +2449,7 @@ class KnowledgeIndex:
                     record_type=candidate.record_type,
                     context_packet=candidate.packet,
                     metadata=candidate.metadata,
+                    canonical_packet=owners.get(candidate.source_file),
                 )
             )
         return out
@@ -2026,13 +2486,6 @@ class KnowledgeIndex:
         kind = raw_kind if raw_kind in NOTE_KINDS else None
         status = str(frontmatter_meta.get("status", "") or "").strip() or None
         last_verified = _normalise_date(frontmatter_meta.get("last_verified"))
-        verified_date = _parse_last_verified(last_verified)
-        if verified_date is None:
-            freshness_state = "unknown"
-        elif verified_date < date.today() - timedelta(days=self.settings.staleness_days):
-            freshness_state = "stale"
-        else:
-            freshness_state = "current"
         return {
             "path": rel,
             "name": PurePosixPath(rel).name,
@@ -2040,7 +2493,7 @@ class KnowledgeIndex:
             "kind": kind,
             "status": status,
             "last_verified": last_verified,
-            "freshness_state": freshness_state,
+            "freshness_state": _freshness(last_verified, self.settings),
             "evidence_summary": record.get("evidence_summary", ""),
         }
 
@@ -2100,6 +2553,8 @@ class KnowledgeIndex:
 
         Navigation reads cached manifest frontmatter only; it never recompiles
         packets, so it is cheap enough to call before every retrieval decision.
+        Folders nested deeper than ``max_depth`` show a ``note_count`` instead of
+        their contents.
         """
         scope = _normalise_path_prefix(path_prefix)
         manifest_files = self._read_manifest().get("files", {})
@@ -2130,8 +2585,10 @@ class KnowledgeIndex:
             rel_parts = tuple(p for p in PurePosixPath(note["path"]).parts)
             relative_parts = rel_parts[len(scope_parts):] if rel_parts[: len(scope_parts)] == scope_parts else rel_parts
             dir_parts = relative_parts[:-1]
-            if max_depth is not None and len(dir_parts) > max_depth:
-                dir_parts = dir_parts[:max_depth]
+            if max_depth is not None and len(dir_parts) > max(0, max_depth):
+                collapsed = ensure_dir(dir_parts[: max(0, max_depth) + 1])
+                collapsed["note_count"] = collapsed.get("note_count", 0) + 1
+                continue
             parent = ensure_dir(dir_parts)
             parent["children"].append({"type": "note", **note})
 
@@ -2184,7 +2641,7 @@ class KnowledgeIndex:
 
         resolved_id = _slugify_note_title(note_id or title)
         applies_lines = "".join(
-            f"\n  - {str(item).strip()}"
+            f"\n  - {_yaml_scalar(item)}"
             for item in (applies_to or [])
             if str(item).strip()
         )
@@ -2196,9 +2653,9 @@ class KnowledgeIndex:
         )
         frontmatter_lines = [
             "---",
-            f"id: {resolved_id}",
+            f"id: {_yaml_scalar(resolved_id)}",
             "kind: investigation",
-            f"scope: {scope.strip() or 'project-specific'}",
+            f"scope: {_yaml_scalar(scope.strip() or 'project-specific')}",
             "status: pending",
             # Capture date drives the pending-age warning; it is not a verification.
             f"captured: {date.today().isoformat()}",
@@ -2239,6 +2696,7 @@ class KnowledgeIndex:
         ]
         return "\n".join(frontmatter_lines) + "\n\n" + "\n".join(body)
 
+    @_hiding_host_paths
     def capture(
         self,
         *,
@@ -2294,6 +2752,7 @@ class KnowledgeIndex:
         if not isinstance(rel_path, str) or not rel_path.strip():
             raise ValueError("path must be a non-empty relative Markdown path")
 
+        rel_path = _without_note_uri(rel_path)
         portable_path = rel_path.replace("\\", "/")
         posix_path = PurePosixPath(portable_path)
         windows_path = PureWindowsPath(rel_path)
@@ -2310,24 +2769,32 @@ class KnowledgeIndex:
             target.relative_to(wiki_root)
         except ValueError as error:
             raise ValueError("path must stay within the canonical wiki root") from error
-        return target
+        return _on_disk_path(wiki_root, target.relative_to(wiki_root))
 
+    @_hiding_host_paths
     def read_doc(self, rel_path: str) -> dict[str, str]:
         target = self._resolve_wiki_markdown_path(rel_path)
+        canonical_path = target.relative_to(self.settings.wiki_root.resolve()).as_posix()
+        if not target.is_file():
+            raise FileNotFoundError(f"note not found: {canonical_path}")
         with target.open("r", encoding="utf-8", newline="") as document:
             content = document.read()
         return {
-            "path": target.relative_to(self.settings.wiki_root.resolve()).as_posix(),
+            "path": canonical_path,
             "content": content,
         }
 
+    @_hiding_host_paths
     def write_doc(self, rel_path: str, content: str) -> dict[str, Any]:
         target = self._resolve_wiki_markdown_path(rel_path)
         canonical_path = target.relative_to(self.settings.wiki_root.resolve()).as_posix()
         with self._document_mutation_lock:
+            if not target.exists():
+                _require_portable_path(canonical_path)
             atomic_write_text(target, content)
         return {"status": "ok", "path": canonical_path}
 
+    @_hiding_host_paths
     def edit_doc(self, rel_path: str, old_text: str, new_text: str) -> dict[str, Any]:
         """Replace one literal, unique fragment under the document mutation lock."""
         target = self._resolve_wiki_markdown_path(rel_path)
@@ -2337,7 +2804,7 @@ class KnowledgeIndex:
             raise ValueError("new_text must be a string (empty deletes the fragment)")
         canonical_path = target.relative_to(self.settings.wiki_root.resolve()).as_posix()
         with self._document_mutation_lock:
-            if not target.exists():
+            if not target.is_file():
                 return {"status": "conflict", "reason": "not_found", "path": canonical_path}
             with target.open("r", encoding="utf-8", newline="") as document:
                 content = document.read()
@@ -2358,6 +2825,7 @@ class KnowledgeIndex:
             atomic_write_text(target, updated)
         return {"status": "ok", "path": canonical_path}
 
+    @_hiding_host_paths
     def verify_doc(self, rel_path: str, result: str, scope: str) -> dict[str, Any]:
         """Record an agent verification block in the note's frontmatter."""
         target = self._resolve_wiki_markdown_path(rel_path)
@@ -2369,20 +2837,22 @@ class KnowledgeIndex:
         canonical_path = target.relative_to(self.settings.wiki_root.resolve()).as_posix()
         today = date.today().isoformat()
         with self._document_mutation_lock:
-            if not target.exists():
+            if not target.is_file():
                 return {"status": "conflict", "reason": "not_found", "path": canonical_path}
             with target.open("r", encoding="utf-8", newline="") as document:
                 content = document.read()
             try:
                 metadata = frontmatter.loads(content.lstrip("\ufeff")).metadata
             except Exception:
-                return {"status": "conflict", "reason": "no_frontmatter", "path": canonical_path}
+                return {"status": "conflict", "reason": "invalid_frontmatter", "path": canonical_path}
             if str(metadata.get("status", "")).strip().lower() == "pending":
                 return {"status": "conflict", "reason": "pending_note", "path": canonical_path}
             verification: dict[str, Any] = {}
-            commit = read_head_commit(
-                getattr(self.settings, "repository_root", self.settings.wiki_root.parent)
-            )
+            repository_root = getattr(self.settings, "repository_root", self.settings.wiki_root.parent)
+            commit = read_head_commit(repository_root)
+            if commit is None and has_git_data(repository_root):
+                # A block without a commit could never be checked against later changes.
+                return {"status": "conflict", "reason": "git_head_unreadable", "path": canonical_path}
             if commit:
                 verification["commit"] = commit
             verification.update({"date": today, "by": "agent", "result": result, "scope": scope})
@@ -2391,9 +2861,9 @@ class KnowledgeIndex:
                     content, verification, today if result == "confirmed" else None
                 )
             except ValueError as error:
-                if str(error) != "no_frontmatter":
+                if str(error) not in ("no_frontmatter", "invalid_frontmatter"):
                     raise
-                return {"status": "conflict", "reason": "no_frontmatter", "path": canonical_path}
+                return {"status": "conflict", "reason": str(error), "path": canonical_path}
             atomic_write_text(target, updated)
         return {"status": "ok", "path": canonical_path, "verification": verification}
 
@@ -2406,39 +2876,74 @@ class KnowledgeIndex:
         target = rel_path.replace("\\", "/").strip("/")
         return normalized in {target, str(PurePosixPath(target).with_suffix(""))}
 
-    def _inbound_links(self, rel_path: str) -> list[str]:
-        inbound: list[str] = []
-        canonical = rel_path.replace("\\", "/")
-        for candidate in relative_md_paths(self.settings.wiki_root):
-            candidate_rel = candidate.as_posix()
-            if candidate_rel == canonical:
-                continue
-            body = (self.settings.wiki_root / candidate).read_text(encoding="utf-8")
-            if any(self._link_targets_path(link, canonical) for link in extract_links(body)):
-                inbound.append(candidate_rel)
-        return inbound
+    def _inbound_references(self, rel_path: str) -> tuple[dict[str, Any], dict[str, Any]]:
+        """What points at a note: conflict details for blocking references, and other findings.
 
+        Wikilinks and relations name a wiki path, so moving the note breaks them.
+        Markdown links do not block. Notes whose relations cannot be read are
+        named, because they may depend on the note without anyone knowing.
+        """
+        links: set[str] = set()
+        relations: list[dict[str, str]] = []
+        markdown_links: list[str] = []
+        unchecked: list[str] = []
+        candidates = [path.as_posix() for path in relative_md_paths(self.settings.wiki_root)]
+        note_paths = {*candidates, rel_path}
+        for candidate in candidates:
+            if candidate == rel_path:
+                continue
+            try:
+                raw = (self.settings.wiki_root / candidate).read_text(encoding="utf-8-sig", errors="replace")
+            except FileNotFoundError:
+                continue
+            except OSError:
+                unchecked.append(_readable_path(candidate))
+                continue
+            if any(self._link_targets_path(link, rel_path) for link in extract_links(raw)):
+                links.add(candidate)
+            if rel_path in markdown_link_paths(raw, candidate):
+                markdown_links.append(candidate)
+            if "relations" not in raw:
+                continue
+            try:
+                metadata, _ = self._parse_note(raw)
+            except InvalidNoteError:
+                unchecked.append(_readable_path(candidate))
+                continue
+            for relation in parse_relations(metadata)[0]:
+                if resolve_target(relation.target, note_paths, set()) == ("note", rel_path):
+                    links.add(candidate)
+                    relations.append({"source": candidate, "type": relation.type})
+        blocking: dict[str, Any] = {"inbound_links": sorted(links)} if links else {}
+        if relations:
+            blocking["inbound_relations"] = relations
+        findings = {"markdown_links": markdown_links, "unchecked_notes": unchecked}
+        return blocking, {name: paths for name, paths in findings.items() if paths}
+
+    @_hiding_host_paths
     def delete_doc(self, rel_path: str) -> dict[str, Any]:
         target = self._resolve_wiki_markdown_path(rel_path)
         canonical_path = target.relative_to(self.settings.wiki_root.resolve()).as_posix()
         with self._document_mutation_lock:
-            if not target.exists():
+            if not target.is_file():
                 return {
                     "status": "conflict",
                     "reason": "not_found",
                     "path": canonical_path,
                 }
-            inbound_links = self._inbound_links(canonical_path)
-            if inbound_links:
+            blocking, findings = self._inbound_references(canonical_path)
+            if blocking:
                 return {
                     "status": "conflict",
                     "reason": "inbound_links_exist",
                     "path": canonical_path,
-                    "inbound_links": inbound_links,
+                    **blocking,
+                    **findings,
                 }
             target.unlink()
-        return {"status": "ok", "path": canonical_path}
+        return {"status": "ok", "path": canonical_path, **findings}
 
+    @_hiding_host_paths
     def rename_doc(
         self,
         source_path: str,
@@ -2449,7 +2954,7 @@ class KnowledgeIndex:
         canonical_source = source.relative_to(self.settings.wiki_root.resolve()).as_posix()
         canonical_destination = destination.relative_to(self.settings.wiki_root.resolve()).as_posix()
         with self._document_mutation_lock:
-            if not source.exists():
+            if not source.is_file():
                 return {
                     "status": "conflict",
                     "reason": "not_found",
@@ -2462,19 +2967,22 @@ class KnowledgeIndex:
                     "source_path": canonical_source,
                     "destination_path": canonical_destination,
                 }
-            inbound_links = self._inbound_links(canonical_source)
-            if inbound_links:
+            _require_portable_path(canonical_destination)
+            blocking, findings = self._inbound_references(canonical_source)
+            if blocking:
                 return {
                     "status": "conflict",
                     "reason": "inbound_links_exist",
                     "source_path": canonical_source,
-                    "inbound_links": inbound_links,
+                    **blocking,
+                    **findings,
                 }
-            destination.parent.mkdir(parents=True, exist_ok=True)
+            make_directories(destination.parent)
             os.replace(source, destination)
         return {
             "status": "ok",
             "source_path": canonical_source,
             "destination_path": canonical_destination,
+            **findings,
         }
 

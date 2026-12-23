@@ -10,7 +10,23 @@ env:
   CANDIDATE_IMAGE: local-rag-wiki:release-candidate
 
 jobs:
+  # Nothing is published unless the Python suite passes.
+  python-unit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    strategy:
+      matrix:
+        python-version: ["3.11", "3.14"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/python-unit
+        with:
+          python-version: ${{ matrix.python-version }}
+
   test-and-release:
+    needs: python-unit
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -73,6 +89,12 @@ jobs:
 
       - name: Verify Linux crash-dump protection
         run: docker run --rm "${CANDIDATE_IMAGE}" python -m unittest discover -s /app/.knowledge-service/tests -p test_runtime_safety.py -v
+
+      # Both need root and a checkout owned by another user, as on a Linux host.
+      - name: Verify file ownership and commit detection
+        run: |
+          docker run --rm "${CANDIDATE_IMAGE}" python -m unittest discover -s /app/.knowledge-service/tests -p test_atomic_io.py -v
+          test "$(docker run --rm -v "${{ github.workspace }}:/repository:ro" "${CANDIDATE_IMAGE}" git -C /repository rev-parse HEAD)" = "$(git rev-parse HEAD)"
 
       - name: Start release-candidate container
         run: |

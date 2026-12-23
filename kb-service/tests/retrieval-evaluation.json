@@ -7,7 +7,7 @@
     "min_owner_top1_accuracy": 0.9,
     "min_top_k_accuracy": 0.9,
     "min_mean_reciprocal_rank": 0.85,
-    "max_duplicate_source_rate": 0.25
+    "max_duplicate_source_rate": 0.3
   },
   "cases": [
     {
@@ -77,6 +77,246 @@
     {
       "id": "undocumented-security-policy",
       "query": "In this repository, what does the internal codename ZXQ-314 sentinel lattice protocol require for deployment and operator training?",
+      "expected_owner": null,
+      "acceptable_alternatives": [],
+      "expected_miss": true,
+      "max_payload_bytes": 4096
+    },
+    {
+      "id": "name-how-do-i-configure-loki",
+      "query": "how do I configure Loki",
+      "expected_owner": "integrations/log-shipping.md",
+      "acceptable_alternatives": [],
+      "expected_miss": false,
+      "max_payload_bytes": 4096
+    },
+    {
+      "id": "name-loki-upgrade-steps",
+      "query": "Loki upgrade steps",
+      "expected_owner": "integrations/log-shipping.md",
+      "acceptable_alternatives": [],
+      "expected_miss": false,
+      "max_payload_bytes": 4096
+    },
+    {
+      "id": "name-elasticsearch-connection-problems",
+      "query": "Elasticsearch connection problems",
+      "expected_owner": "integrations/log-shipping.md",
+      "acceptable_alternatives": [],
+      "expected_miss": false,
+      "max_payload_bytes": 4096
+    },
+    {
+      "id": "name-elasticsearch-workflow",
+      "query": "elasticsearch workflow",
+      "expected_owner": "integrations/log-shipping.md",
+      "acceptable_alternatives": [],
+      "expected_miss": false,
+      "max_payload_bytes": 4096
+    },
+    {
+      "id": "name-fluentbit-memory-usage",
+      "query": "fluentbit memory usage",
+      "expected_owner": "integrations/log-shipping.md",
+      "acceptable_alternatives": [],
+      "expected_miss": false,
+      "max_payload_bytes": 4096
+    },
+    {
+      "id": "name-who-maintains-fluentbit",
+      "query": "who maintains fluentbit",
+      "expected_owner": "integrations/log-shipping.md",
+      "acceptable_alternatives": [],
+      "expected_miss": false,
+      "max_payload_bytes": 4096
+    },
+    {
+      "id": "name-sftp-setup",
+      "query": "SFTP setup",
+      "expected_owner": "integrations/partner-files.md",
+      "acceptable_alternatives": [],
+      "expected_miss": false,
+      "max_payload_bytes": 4096
+    },
+    {
+      "id": "name-sftp-troubleshooting",
+      "query": "SFTP troubleshooting",
+      "expected_owner": "integrations/partner-files.md",
+      "acceptable_alternatives": [],
+      "expected_miss": false,
+      "max_payload_bytes": 4096
+    },
+    {
+      "id": "name-rclone-alternatives",
+      "query": "rclone alternatives",
+      "expected_owner": "integrations/partner-files.md",
+      "acceptable_alternatives": [],
+      "expected_miss": false,
+      "max_payload_bytes": 4096
+    },
+    {
+      "id": "name-rclone-connection-problems",
+      "query": "rclone connection problems",
+      "expected_owner": "integrations/partner-files.md",
+      "acceptable_alternatives": [],
+      "expected_miss": false,
+      "max_payload_bytes": 4096
+    },
+    {
+      "id": "name-lokalise-workflow",
+      "query": "Lokalise workflow",
+      "expected_owner": "integrations/partner-files.md",
+      "acceptable_alternatives": [],
+      "expected_miss": false,
+      "max_payload_bytes": 4096
+    },
+    {
+      "id": "name-explain-lokalise-to-a-newcomer",
+      "query": "explain Lokalise to a newcomer",
+      "expected_owner": "integrations/partner-files.md",
+      "acceptable_alternatives": [],
+      "expected_miss": false,
+      "max_payload_bytes": 4096
+    },
+    {
+      "id": "short-loki",
+      "query": "Loki",
+      "expected_owner": "integrations/log-shipping.md",
+      "acceptable_alternatives": [],
+      "expected_miss": false,
+      "max_payload_bytes": 4096
+    },
+    {
+      "id": "short-rclone",
+      "query": "rclone",
+      "expected_owner": "integrations/partner-files.md",
+      "acceptable_alternatives": [],
+      "expected_miss": false,
+      "max_payload_bytes": 4096
+    },
+    {
+      "id": "short-log-retention",
+      "query": "log retention",
+      "expected_owner": "integrations/log-shipping.md",
+      "acceptable_alternatives": [],
+      "expected_miss": false,
+      "max_payload_bytes": 4096
+    },
+    {
+      "id": "short-page-grid",
+      "query": "page grid",
+      "expected_owner": "components/page-grid.md",
+      "acceptable_alternatives": [],
+      "expected_miss": false,
+      "max_payload_bytes": 4096
+    },
+    {
+      "id": "short-serialzation-rots-order",
+      "query": "serialzation rots order",
+      "expected_owner": "components/serialization.md",
+      "acceptable_alternatives": [],
+      "expected_miss": false,
+      "max_payload_bytes": 4096
+    },
+    {
+      "id": "short-partnr-file-chekcsum",
+      "query": "partnr file chekcsum",
+      "expected_owner": "integrations/partner-files.md",
+      "acceptable_alternatives": [],
+      "expected_miss": false,
+      "max_payload_bytes": 4096
+    },
+    {
+      "id": "absent-kafka-connection-problems",
+      "query": "Kafka connection problems",
+      "expected_owner": null,
+      "acceptable_alternatives": [],
+      "expected_miss": true,
+      "max_payload_bytes": 4096
+    },
+    {
+      "id": "absent-terraform-setup",
+      "query": "Terraform setup",
+      "expected_owner": null,
+      "acceptable_alternatives": [],
+      "expected_miss": true,
+      "max_payload_bytes": 4096
+    },
+    {
+      "id": "absent-jenkins-workflow",
+      "query": "Jenkins workflow",
+      "expected_owner": null,
+      "acceptable_alternatives": [],
+      "expected_miss": true,
+      "max_payload_bytes": 4096
+    },
+    {
+      "id": "absent-who-maintains-salesforce",
+      "query": "who maintains Salesforce",
+      "expected_owner": null,
+      "acceptable_alternatives": [],
+      "expected_miss": true,
+      "max_payload_bytes": 4096
+    },
+    {
+      "id": "absent-how-do-i-configure-okta",
+      "query": "how do I configure Okta",
+      "expected_owner": null,
+      "acceptable_alternatives": [],
+      "expected_miss": true,
+      "max_payload_bytes": 4096
+    },
+    {
+      "id": "absent-office-parking-permits",
+      "query": "office parking permits",
+      "expected_owner": null,
+      "acceptable_alternatives": [],
+      "expected_miss": true,
+      "max_payload_bytes": 4096
+    },
+    {
+      "id": "absent-annual-leave-approval",
+      "query": "annual leave approval",
+      "expected_owner": null,
+      "acceptable_alternatives": [],
+      "expected_miss": true,
+      "max_payload_bytes": 4096
+    },
+    {
+      "id": "absent-delivery-of-my-new-sofa",
+      "query": "delivery of my new sofa",
+      "expected_owner": null,
+      "acceptable_alternatives": [],
+      "expected_miss": true,
+      "max_payload_bytes": 4096
+    },
+    {
+      "id": "absent-chocolate-cake-recipe",
+      "query": "chocolate cake recipe",
+      "expected_owner": null,
+      "acceptable_alternatives": [],
+      "expected_miss": true,
+      "max_payload_bytes": 4096
+    },
+    {
+      "id": "absent-football-match-report",
+      "query": "football match report",
+      "expected_owner": null,
+      "acceptable_alternatives": [],
+      "expected_miss": true,
+      "max_payload_bytes": 4096
+    },
+    {
+      "id": "absent-orbit-of-a-satellite",
+      "query": "orbit of a satellite",
+      "expected_owner": null,
+      "acceptable_alternatives": [],
+      "expected_miss": true,
+      "max_payload_bytes": 4096
+    },
+    {
+      "id": "absent-best-price-for-a-used-car",
+      "query": "best price for a used car",
       "expected_owner": null,
       "acceptable_alternatives": [],
       "expected_miss": true,

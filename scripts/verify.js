@@ -1,17 +1,37 @@
 #!/usr/bin/env node
 
-const { spawnSync } = require("child_process");
+const { spawn, spawnSync } = require("child_process");
 const fs = require("fs");
 const path = require("path");
 const YAML = require("yaml");
 
+// Settings of the developer's own wiki must not reach the processes under test.
+for (const name of Object.keys(process.env)) if (/^(KB|WIKI_KIT)_/i.test(name)) delete process.env[name];
 // install/update provision Docker by default; these installer tests must stay
 // hermetic. Individual scenarios opt back in by overriding this variable.
 process.env.WIKI_KIT_SKIP_DOCKER = "1";
+// Fail closed: a child process that slips past a skip or a fake finds no daemon
+// and names no volume a real wiki uses.
+const NO_DOCKER_HOST = process.platform === "win32"
+  ? "npipe:////./pipe/wiki-kit-docker-unavailable"
+  : "unix:///tmp/wiki-kit-docker-unavailable.sock";
+process.env.DOCKER_HOST = NO_DOCKER_HOST;
+process.env.HF_CACHE_VOLUME = "wiki-kit-verify-hf-cache";
 
 const ROOT = path.resolve(__dirname, "..");
-const ARTIFACTS_ROOT = path.join(ROOT, ".artifacts");
-const NPM = process.platform === "win32" ? "npm.cmd" : "npm";
+fs.mkdirSync(path.join(ROOT, ".artifacts"), { recursive: true });
+// Every run has its own scratch and temporary folder (wiki-kit keeps its locks there),
+// so that parallel runs do not meet. Both go when the run ends.
+const ARTIFACTS_ROOT = fs.mkdtempSync(path.join(ROOT, ".artifacts", "verify-"));
+const TEMP_ROOT = path.join(ARTIFACTS_ROOT, "temp");
+fs.mkdirSync(TEMP_ROOT);
+for (const name of ["TEMP", "TMP", "TMPDIR"]) process.env[name] = TEMP_ROOT;
+const COMMAND_TIMEOUT_MS = 120000;
+const children = new Set();
+process.on("exit", () => {
+  for (const child of children) child.kill();
+  try { fs.rmSync(ARTIFACTS_ROOT, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch {}
+});
 const PACKAGE_METADATA = require(path.join(ROOT, "package.json"));
 const {
   DEFAULT_IMAGE,
@@ -23,9 +43,9 @@ const {
   "runtime", "wiki-manager-contract.js"
 ));
 
+// Throws, so that `finally` blocks stop what a scenario started.
 function fail(message) {
-  console.error(`verify: ${message}`);
-  process.exit(1);
+  throw new Error(message);
 }
 
 function assert(condition, message) {
@@ -38,6 +58,7 @@ function run(command, args, options = {}) {
     encoding: "utf8",
     stdio: "pipe",
     windowsHide: true,
+    timeout: COMMAND_TIMEOUT_MS,
     ...options,
   });
 
@@ -59,6 +80,7 @@ function expectFailure(command, args, expectedMessage, options = {}) {
     encoding: "utf8",
     stdio: "pipe",
     windowsHide: true,
+    timeout: COMMAND_TIMEOUT_MS,
     ...options,
   });
 
@@ -77,7 +99,7 @@ function expectFailure(command, args, expectedMessage, options = {}) {
 }
 
 function runNpm(args) {
-  const npmCache = path.join(ARTIFACTS_ROOT, ".npm-cache");
+  const npmCache = path.join(ROOT, ".artifacts", ".npm-cache");
   fs.mkdirSync(npmCache, { recursive: true });
   const options = {
     env: {
@@ -86,10 +108,16 @@ function runNpm(args) {
     },
   };
 
-  if (process.env.npm_execpath) {
-    return run(process.execPath, [process.env.npm_execpath, ...args], options);
+  // Node cannot spawn npm.cmd without a shell, so on Windows run npm's own script,
+  // which sits beside npm.cmd.
+  let npmScript = process.env.npm_execpath;
+  if (!npmScript && process.platform === "win32") {
+    npmScript = [path.dirname(process.execPath), ...(process.env.PATH || "").split(path.delimiter)]
+      .map((dir) => path.join(dir, "node_modules", "npm", "bin", "npm-cli.js"))
+      .find((file) => fs.existsSync(file));
+    assert(npmScript, "npm was not found beside node or on PATH");
   }
-  return run(NPM, args, options);
+  return npmScript ? run(process.execPath, [npmScript, ...args], options) : run("npm", args, options);
 }
 
 function prepareScratch(dir) {
@@ -283,11 +311,8 @@ function verifyDockerProvisioning() {
   assert(skipped.stdout.includes("Skipped Docker setup"), "--skip-docker did not skip Docker provisioning");
 
   // An unreachable Docker daemon must never fail an install: files are already usable.
-  const unreachableHost = process.platform === "win32"
-    ? "npipe:////./pipe/wiki-kit-docker-unavailable"
-    : "unix:///tmp/wiki-kit-docker-unavailable.sock";
   const unreachable = run(process.execPath, [cli, "update", root], {
-    env: { ...process.env, WIKI_KIT_SKIP_DOCKER: "", DOCKER_HOST: unreachableHost },
+    env: { ...process.env, WIKI_KIT_SKIP_DOCKER: "" },
   });
   assert(
     unreachable.stderr.includes("Docker is not reachable") && unreachable.stderr.includes("wiki-kit start ."),
@@ -488,7 +513,7 @@ function verifyDiagnostics() {
 
   delete stale.mcpServers["wiki-manager"];
   fs.writeFileSync(mcpPath, JSON.stringify(stale), "utf8");
-  assert(wiki(["status", root]).stdout.includes(".mcp.json: wiki-manager entry is missing"), "status did not diagnose a missing entry");
+  assert(wiki(["status", root]).stdout.includes("MCP configs without a wiki-manager entry: .mcp.json"), "status did not diagnose a missing entry");
 
   fs.writeFileSync(mcpPath, "{ invalid root MCP\r\n", "utf8");
   const invalid = fs.readFileSync(mcpPath);
@@ -501,29 +526,30 @@ function verifyDiagnostics() {
 }
 
 const LEGACY_AGENTS_BLOCK = `${MANAGED_BEGIN}\n## Project Knowledge\n\n\`wiki/\` holds the project's contracts.\n${MANAGED_END}\n`;
+// Lines every released version of these files had.
+const SHIPPED = {
+  "run-wiki-manager.mcp.js": "#!/usr/bin/env node\n// Docker image (and tag) that provides the kb-service MCP knowledge service.\n",
+  "wiki-manager-contract.js": "// Single source of truth for the shared release version. Both kb-service and\n// wiki-kit ride the same Git tag\n",
+  "wiki-manager-manifest.js": "// Static MCP manifest for the wiki-manager stdio runner. The runner answers\n",
+  "update-wiki-kit.cmd": "@echo off\r\nnode -e \"const marker=path.resolve(process.argv[1],'.wiki-kit-install.json');\"\r\n",
+  "update-wiki-kit.sh": "#!/usr/bin/env sh\nnode -e \"const marker=path.resolve(process.argv[1],'.wiki-kit-install.json');\"\n",
+  "package.json": '{\n  "private": true,\n  "type": "commonjs"\n}\n',
+  "README.md": "# Wiki Kit\n\nThis directory is the managed local runner payload for the repository wiki.\n",
+  ".wiki-kit-install.json": JSON.stringify({ packageName: "@ihorleleka/wiki-kit", defaultImage: "ihorleleka/project-rag-wiki:0.0.1" }),
+  "integrations/local-rag-wiki.integration.json": '{ "schemaVersion": 1, "id": "local-rag-wiki", "version": "0.1.0" }\n',
+  "plugins/marketplace.json": '{ "name": "local-rag-wiki", "plugins": [{ "name": "wiki-kit" }] }\n',
+};
+const SHIPPED_SKILL = "---\nname: wiki\ndescription: Use when the user mentions wiki, knowledge base, packets, schema reports, or wiki_* tools.\n---\n# old skill\n";
 const LEGACY_CLAUDE_BLOCK = `${MANAGED_BEGIN}\n@AGENTS.md\n${MANAGED_END}\n`;
 
 function writeLegacyInstall(root, agentsDir) {
   const dir = path.join(root, agentsDir);
-  fs.mkdirSync(path.join(dir, "integrations"), { recursive: true });
-  fs.mkdirSync(path.join(dir, "plugins"), { recursive: true });
-  fs.mkdirSync(path.join(dir, "skills", "wiki"), { recursive: true });
+  writeFiles(dir, { ...SHIPPED, "skills/wiki/SKILL.md": SHIPPED_SKILL });
   fs.mkdirSync(path.join(root, ".dsh"), { recursive: true });
-  fs.writeFileSync(path.join(dir, "run-wiki-manager.mcp.js"), "// old runner\n");
-  fs.writeFileSync(path.join(dir, "wiki-manager-contract.js"), "// old\n");
-  fs.writeFileSync(path.join(dir, "wiki-manager-manifest.js"), "// old\n");
-  fs.writeFileSync(path.join(dir, "update-wiki-kit.cmd"), "@echo off\n");
-  fs.writeFileSync(path.join(dir, "update-wiki-kit.sh"), "#!/bin/sh\n");
-  fs.writeFileSync(path.join(dir, "package.json"), '{\n  "private": true,\n  "type": "commonjs"\n}\n');
-  fs.writeFileSync(path.join(dir, "README.md"), "# Wiki Kit\n\nManaged files.\n");
-  fs.writeFileSync(path.join(dir, ".wiki-kit-install.json"), JSON.stringify({ packageName: "x", defaultImage: "ihorleleka/project-rag-wiki:0.0.1" }));
-  fs.writeFileSync(path.join(dir, "integrations", "local-rag-wiki.integration.json"), "{}\n");
-  fs.writeFileSync(path.join(dir, "plugins", "marketplace.json"), "{}\n");
-  fs.writeFileSync(path.join(dir, "skills", "wiki", "SKILL.md"), "# old skill\n");
   fs.writeFileSync(path.join(dir, "mine.txt"), "user file\n");
   fs.writeFileSync(path.join(root, ".dsh", ".dsh-mcp-client.js"), "// Workspace-delivered fork of @deepseek-ai/dsh-mcp-client 0.1.1-rc.2.\n");
-  fs.writeFileSync(path.join(root, ".dsh", "README.md"), "# DeepSeek Harness integration\n");
-  fs.writeFileSync(path.join(root, ".dsh", "package.json"), '{\n  "type": "module"\n}\n');
+  fs.writeFileSync(path.join(root, ".dsh", "README.md"), "# DeepSeek Harness integration\n\nThese files connect DeepSeek Harness to this repository's wiki service.\n");
+  fs.writeFileSync(path.join(root, ".dsh", "package.json"), '{\n  "private": true,\n  "type": "module"\n}\n');
   fs.writeFileSync(path.join(root, ".dsh", "mcp.servers.yml"), `servers:\n  wiki-manager:\n    transport: stdio\n    command: node\n    args: ["${agentsDir}/run-wiki-manager.mcp.js"]\n`);
   fs.writeFileSync(path.join(root, ".gitattributes"), "*.png binary\n# BEGIN WIKI-KIT MANAGED LINE ENDINGS\nwiki/**/*.md text eol=lf\n# END WIKI-KIT MANAGED LINE ENDINGS\n");
 }
@@ -598,8 +624,7 @@ function verifyMcpCommand() {
     cwd: root,
     env: {
       ...process.env,
-      DOCKER_HOST: process.platform === "win32" ? "npipe:////./pipe/wiki-kit-docker-unavailable" : "unix:///tmp/wiki-kit-docker-unavailable.sock",
-      KB_DOCKER_DAEMON_TIMEOUT_MS: "100",
+      KB_DOCKER_DAEMON_TIMEOUT_MS: "15000", // a refusal takes seconds on a busy machine
       KB_WARMUP_TIMEOUT_MS: "20000",
     },
     input: `${messages.map(message => JSON.stringify(message)).join("\n")}\n`,
@@ -617,8 +642,8 @@ function verifyMcpCommand() {
   const call = byId.get(3)?.result;
   assert(call?.isError === true, "tool call without Docker did not return a tool error");
   const text = call.content?.[0]?.text || "";
-  assert(/could not start/.test(text) && /Docker Desktop's Linux engine is unavailable/.test(text), "tool error did not explain the Docker failure");
-  assert(/npx -y @ihorleleka\/wiki-kit start \./.test(text), "tool error did not give the recovery command");
+  assert(/could not start/.test(text) && /Docker Desktop's Linux engine is unavailable/.test(text), `tool error did not explain the Docker failure: ${text}`);
+  assert(/npx -y @ihorleleka\/wiki-kit@\d+\.\d+\.\d+ start \./.test(text), "tool error did not give the recovery command");
   assert(Date.now() - started < 30000, "runner did not answer promptly");
   assert(!fs.existsSync(path.join(root, "wiki")), "a Docker-less start must not create wiki/");
 }
@@ -628,6 +653,15 @@ function verifyCliCommands() {
   expectFailure(process.execPath, [CLI, "search", ".", "q", "--top-k", "0"], "--top-k must be a positive integer");
   expectFailure(process.execPath, [CLI, "search", ".", "q", "--depth", "full"], "--depth must be abstract or packet");
   expectFailure(process.execPath, [CLI, "install", path.join(ARTIFACTS_ROOT, "does-not-exist")], "Target directory does not exist");
+  expectFailure(process.execPath, [CLI, "status", ".", "other"], "status takes one target");
+  assert(wiki(["--version"]).stdout.trim() === PACKAGE_METADATA.version, "--version did not print the version");
+
+  const repository = path.join(ARTIFACTS_ROOT, "verify-smoke-root-hint");
+  prepareScratch(repository);
+  fs.mkdirSync(path.join(repository, ".git"));
+  fs.mkdirSync(path.join(repository, "src"));
+  assert(wiki(["status", path.join(repository, "src")]).stderr.includes(`inside the repository ${repository}`), "a subfolder target gave no hint about the repository root");
+  assert(wiki(["status", repository]).stderr === "", "a repository root must not produce a hint");
 }
 
 function verifyPublishedPackage() {
@@ -671,7 +705,863 @@ function verifyPublishedPackage() {
   assert(skillMeta.name === "wiki", "skills/wiki/SKILL.md frontmatter name must match its folder for APM");
 }
 
-function main() {
+// Installs with `args`, then updates twice: the first run must produce exactly
+// `expected` and the following runs must not change a byte.
+function assertExactEdits(name, files, expected, args = ["update"]) {
+  const root = path.join(ARTIFACTS_ROOT, `verify-exact-${name}`);
+  prepareScratch(root);
+  writeFiles(root, files);
+  for (const command of [args, ["update"], ["update"]]) {
+    wiki([command[0], root, ...command.slice(1)]);
+    for (const [file, content] of Object.entries(expected)) {
+      const target = path.join(root, file);
+      if (content === null) {
+        assert(!fs.existsSync(target), `${name}: ${file} should have been deleted`);
+        continue;
+      }
+      assert(fs.existsSync(target), `${name}: ${file} is missing`);
+      const actual = fs.readFileSync(target);
+      assert(actual.equals(Buffer.from(content)), `${name}: ${file} is not byte-exact after ${command[0]}:\n${JSON.stringify(actual.toString("latin1"))}\nexpected\n${JSON.stringify(Buffer.from(content).toString("latin1"))}`);
+    }
+  }
+  return root;
+}
+
+function writeFiles(root, files) {
+  for (const [file, content] of Object.entries(files)) {
+    fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
+    fs.writeFileSync(path.join(root, file), content);
+  }
+}
+
+const OLD_SPEC = `${PACKAGE_METADATA.name}@0.0.1`;
+const SPEC = EXPECTED_ARGS[1];
+const refreshed = (text) => text.replace(OLD_SPEC, SPEC);
+
+function verifyExactJsonEdits() {
+  // Only the pinned version changes; env, timeouts, comments, tabs, CRLF and the BOM stay.
+  const mcp = `\uFEFF{\r\n\t"mcpServers": {\r\n\t\t// mine\r\n\t\t"wiki-manager": {\r\n\t\t\t"env": { "KB_VOLUME": "v" }, /* keep */\r\n\t\t\t"command": "npx",\r\n\t\t\t"timeout": 5,\r\n\t\t\t"args": [\r\n\t\t\t\t"-y", // yes\r\n\t\t\t\t"${OLD_SPEC}",\r\n\t\t\t\t"mcp"\r\n\t\t\t]\r\n\t\t},\r\n\t\t"b": { "url": "http://x/,}" },\r\n\t},\r\n}`;
+  const opencode = `{\n  "mcp": {\n    "wiki-manager": { "type": "local", "enabled": false, "command": ["npx", "-y", "${OLD_SPEC}", "mcp"], "environment": { "KB_TOP_K": "3" }, "timeout": 9 }\n  },\n  "instructions": ["AGENTS.md", "B.md"]\n}\n\n`;
+  const opencodeV2 = `{ "mcp": { "servers": { "wiki-manager": { "type": "local", "command": ["npx", "-y", "${OLD_SPEC}", "mcp"], "disabled": true } } } }`;
+  const vscode = `{\n  "servers": {\n    "wiki-manager": {\n      "type": "stdio",\n      "command": "npx",\n      "args": ["-y", "${OLD_SPEC}", "mcp"],\n      "cwd": "\${workspaceFolder}",\n      "envFile": ".env"\n    }\n  }\n}\n`;
+  assertExactEdits("json-refresh", { ".mcp.json": mcp, "opencode.json": opencode, "opencode.jsonc": opencodeV2, ".vscode/mcp.json": vscode },
+    { ".mcp.json": refreshed(mcp), "opencode.json": refreshed(opencode), "opencode.jsonc": refreshed(opencodeV2), ".vscode/mcp.json": refreshed(vscode) });
+
+  // Inserted keys follow the file's own indentation, line endings and commas.
+  const entry = (indent, unit, eol) => [
+    `"wiki-manager": {`, `${unit}"command": "npx",`, `${unit}"args": [`, `${unit}${unit}"-y",`, `${unit}${unit}"${SPEC}",`, `${unit}${unit}"mcp"`, `${unit}]`, "}",
+  ].map((line) => indent + line).join(eol);
+  assertExactEdits("json-insert", {
+    ".mcp.json": '{\r\n\t"mcpServers": {\r\n\t\t"a": { "command": "x" } // one, two,\r\n\t\t// "old": { "command": "y" },\r\n\t}\r\n}\r\n',
+    ".vscode/settings.json": '{ "chat.mcp.autostart": "never", "chat.mcp.discovery.enabled": { "claude-desktop": false } }',
+    ".claude/settings.json": '{\n    "env": {\n        "A": "1",\n    },\n}\n',
+  }, {
+    ".mcp.json": `{\r\n\t"mcpServers": {\r\n\t\t"a": { "command": "x" }, // one, two,\r\n\t\t// "old": { "command": "y" },\r\n${entry("\t\t", "\t", "\r\n")}\r\n\t}\r\n}\r\n`,
+    ".vscode/settings.json": '{ "chat.mcp.autostart": "never", "chat.mcp.discovery.enabled": { "claude-desktop": false } }',
+    ".claude/settings.json": '{\n    "env": {\n        "A": "1",\n        "MCP_TIMEOUT": "150000"\n    },\n}\n',
+  }, ["install"]);
+  assertExactEdits("json-fresh", { ".mcp.json": "", ".claude/settings.json": "{}" }, {
+    ".mcp.json": `{\n  "mcpServers": {\n${entry("    ", "  ", "\n")}\n  }\n}\n`,
+    ".vscode/settings.json": '{\n  "chat.mcp.autostart": "newAndOutdated"\n}\n',
+    ".claude/settings.json": '{\n  "env": {\n    "MCP_TIMEOUT": "150000"\n  }\n}',
+  }, ["install"]);
+  const single = '{"mcpServers":{"a":{"command":"x"}}}';
+  const root = assertExactEdits("json-single-line", { ".mcp.json": single }, {}, ["install"]);
+  const text = fs.readFileSync(path.join(root, ".mcp.json"), "utf8");
+  assert(JSON.parse(text).mcpServers["wiki-manager"] && text.startsWith(single.slice(0, -2)), "single-line .mcp.json was not extended in place");
+}
+
+function verifyExactTomlEdits() {
+  // Everything after, inside and around the wiki-manager tables survives.
+  const codex = `\uFEFFmodel = "gpt" # why\r\nnotes = """\r\n[mcp_servers.wiki-manager]\r\ncommand = "decoy"\r\n"""\r\n\r\n[mcp_servers."wiki-manager"] # mine\r\n  command = "npx" # run\r\n  args = [\r\n    "-y", # yes ]\r\n    '${OLD_SPEC}',\r\n    "mcp",\r\n  ]\r\n  enabled = false\r\n  startup_timeout_sec = 20\r\n  tool_timeout_sec = 300\r\n  default_tools_approval_mode = "prompt"\r\n  enabled_tools = ["wiki_search"]\r\n[mcp_servers.wiki-manager.env]\r\nKB_VOLUME = "v"\r\n[mcp_servers.wiki-manager.tools.wiki_write]\r\napproval_mode = "prompt"\r\n\r\n# My profile\r\n[profiles.fast] # comment\r\nmodel = 'mini'\r\nsince = 2026-12-22 10:00:00\r\n\r\n[[hooks.items]]\r\ncommand = "important"\r\n\r\n\r\n`;
+  assertExactEdits("toml-refresh", { ".codex/config.toml": codex }, { ".codex/config.toml": codex.replace(`'${OLD_SPEC}'`, JSON.stringify(SPEC)) });
+
+  const args = EXPECTED_ARGS.map((arg) => JSON.stringify(arg)).join(", ");
+  // Oldest generated entry: only the launcher is swapped and missing timeouts added; no approval is written.
+  const legacy = '[mcp_servers.wiki-manager]\ncommand = "node"\nargs = [".agents/run-wiki-manager.mcp.js"]\n[[arr]]\nx = 1';
+  assertExactEdits("toml-legacy", { ".codex/config.toml": legacy }, {
+    ".codex/config.toml": `[mcp_servers.wiki-manager]\ncommand = "npx"\nargs = [${args}]\nstartup_timeout_sec = 150.0\ntool_timeout_sec = 120.0\n[[arr]]\nx = 1`,
+  });
+  assertExactEdits("toml-inline", { ".codex/config.toml": 'mcp_servers.a.command = "x"\nmcp_servers.wiki-manager = { command = "node", args = ["old"], env = { A = "1" } } # c\n' }, {
+    ".codex/config.toml": `mcp_servers.a.command = "x"\nmcp_servers.wiki-manager = { command = "npx", args = [${args}], env = { A = "1" }, startup_timeout_sec = 150.0, tool_timeout_sec = 120.0 } # c\n`,
+  });
+  assertExactEdits("toml-dotted", { ".codex/config.toml": '[mcp_servers]\nwiki-manager.command = "node"\nwiki-manager.args = ["old"]\nother.command = "x"\n' }, {
+    ".codex/config.toml": `[mcp_servers]\nwiki-manager.command = "npx"\nwiki-manager.args = [${args}]\nwiki-manager.startup_timeout_sec = 150.0\nwiki-manager.tool_timeout_sec = 120.0\nother.command = "x"\n`,
+  });
+  const unrelated = '[mcp_servers.other]\ncommand="k"\n\n\n';
+  assertExactEdits("toml-unrelated", { ".codex/config.toml": unrelated }, { ".codex/config.toml": unrelated });
+}
+
+function snapshotTree(root) {
+  const files = {};
+  const walk = (dir) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else if (entry.isSymbolicLink()) files[path.relative(root, full).replace(/\\/g, "/")] = `-> ${fs.readlinkSync(full)}`;
+      else files[path.relative(root, full).replace(/\\/g, "/")] = fs.readFileSync(full).toString("latin1");
+    }
+  };
+  walk(root);
+  return JSON.stringify(files);
+}
+
+// One unusable config stops the install before anything is written, and is named.
+function verifyInvalidConfigsStopEarly() {
+  const cases = {
+    ".mcp.json": ["{ bad", "[]", '{"mcpServers": ["x"]}', Buffer.from('{"a":"\xe9"}', "latin1"), '{"a":1,,}'],
+    ".vscode/mcp.json": ["{ bad"],
+    ".vscode/settings.json": ["{ bad"],
+    ".claude/settings.json": ["{ bad", '{"env":"text"}'],
+    "opencode.json": ["{ bad"],
+    ".codex/config.toml": ['[mcp_servers.wiki-manager]\ncommand = "npx\n', '[mcp_servers.wiki-manager]\ncommand = npx\n', '[mcp_servers.wiki-manager]\ncommand = "a"\ncommand = "b"\n'],
+  };
+  const root = path.join(ARTIFACTS_ROOT, "verify-invalid-config");
+  for (const [file, contents] of Object.entries(cases)) {
+    for (const content of contents) {
+      prepareScratch(root);
+      writeFiles(root, { [file]: content, "AGENTS.md": LEGACY_AGENTS_BLOCK });
+      const before = snapshotTree(root);
+      expectFailure(process.execPath, [CLI, "install", root], `wiki-kit: ${file}: `);
+      assert(snapshotTree(root) === before, `a bad ${file} left a half-done install (${content})`);
+    }
+  }
+}
+
+function verifyUserFilesSurvive() {
+  // Same names as old wiki-kit files, but nothing shows that wiki-kit wrote them.
+  const mine = {
+    ".agents/plugins/marketplace.json": '{"name":"my-company","plugins":[]}',
+    ".agents/skills/migrate-wiki/SKILL.md": "mine",
+    ".agents/README.md": "# Wiki Kitchen notes\n",
+    ".agents/package.json": '{\n  "private": true,\n  "type": "commonjs"\n}\n',
+    ".agents/update-wiki-kit.sh": "echo mine\n",
+    ".agents/skills/wiki/notes.md": "my note",
+    ".dsh/package.json": '{"type":"module","name":"mine"}',
+    ".dsh/README.md": "# DeepSeek Harness integration\n\nOur own notes.\n",
+    ".dsh/mcp.servers.yml": "servers:\n  wiki-manager:\n    command: mine\n",
+  };
+  assertExactEdits("user-files", mine, mine, ["install"]);
+
+  // Beside a real old install, a marketplace file the user replaced still survives.
+  const root = path.join(ARTIFACTS_ROOT, "verify-user-files-legacy");
+  prepareScratch(root);
+  writeLegacyInstall(root, ".agents");
+  writeFiles(root, { ".agents/plugins/marketplace.json": mine[".agents/plugins/marketplace.json"] });
+  wiki(["update", root]);
+  assertNoLegacy(root);
+  assert(fs.readFileSync(path.join(root, ".agents/plugins/marketplace.json"), "utf8") === mine[".agents/plugins/marketplace.json"], "a user marketplace.json was deleted");
+}
+
+const OWN_SKILL = "---\nname: wiki\ndescription: How our team uses wiki-manager and wiki_search.\n---\n";
+
+// Content decides, per file: a name or a mention of the kit is not enough.
+function verifyLookalikesSurvive() {
+  const mine = {
+    ".agents/update-wiki-kit.sh": "#!/bin/sh\nnpx @ihorleleka/wiki-kit update . && ./notify.sh\n",
+    ".agents/README.md": "# Wiki Kit\n\nHow our team uses wiki-kit and wiki-manager.\n",
+    ".agents/package.json": SHIPPED["package.json"],
+  };
+  const root = assertExactEdits("lookalikes", mine, mine, ["install"]);
+  const kept = wiki(["update", root]).stdout;
+  assert(/^Kept, not recognised as wiki-kit files: \.agents\/update-wiki-kit\.sh$/m.test(kept), `install did not say what it kept: ${kept}`);
+
+  // The same beside an old install, in the default and in a custom folder.
+  for (const agentsDir of [".agents", "ai"]) {
+    const marked = path.join(ARTIFACTS_ROOT, `verify-lookalikes-${agentsDir.replace(/\W/g, "")}`);
+    prepareScratch(marked);
+    writeLegacyInstall(marked, agentsDir);
+    const own = {
+      "run-wiki-manager.mcp.js": "// my fork of wiki-manager\n",
+      "README.md": mine[".agents/README.md"],
+      "skills/wiki-maintenance/SKILL.md": "my team rota",
+      "skills/migrate-wiki/data.csv": "x",
+      ...(agentsDir === ".agents" ? {} : { "skills/wiki/SKILL.md": OWN_SKILL }),
+    };
+    writeFiles(path.join(marked, agentsDir), own);
+    const report = wiki(["update", marked]).stdout;
+    for (const [file, content] of Object.entries(own)) {
+      assert(fs.existsSync(path.join(marked, agentsDir, file)), `update deleted the user's ${agentsDir}/${file}`);
+      assert(fs.readFileSync(path.join(marked, agentsDir, file), "utf8") === content, `update changed ${agentsDir}/${file}`);
+      const named = file.startsWith("skills/wiki/") ? file : file.split("/").slice(0, 2).join("/");
+      assert(new RegExp(`^Kept, .*${agentsDir}/${named}`, "m").test(report), `update did not mention ${agentsDir}/${file}: ${report}`);
+    }
+    for (const gone of ["wiki-manager-contract.js", "update-wiki-kit.sh", "plugins", ".wiki-kit-install.json"]) {
+      assert(!fs.existsSync(path.join(marked, agentsDir, gone)), `legacy ${agentsDir}/${gone} remains`);
+    }
+  }
+}
+
+// A folder link that Windows lets every user create.
+function link(target, file) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.symlinkSync(target, file, process.platform === "win32" ? "junction" : "dir");
+}
+
+function assertRefused(root, expected, options) {
+  const before = snapshotTree(root);
+  expectFailure(process.execPath, [CLI, "install", root], expected, options);
+  assert(snapshotTree(root) === before, `a refused install changed something (${expected})`);
+}
+
+function verifyOwnWikiSkill() {
+  const root = path.join(ARTIFACTS_ROOT, "verify-own-skill");
+  const outside = path.join(ARTIFACTS_ROOT, "verify-own-skill-outside");
+  for (const file of [".agents/skills/wiki/SKILL.md", ".claude/skills/wiki/SKILL.md", ".claude/skills/wiki/references/authoring.md"]) {
+    prepareScratch(root);
+    writeFiles(root, { [file]: OWN_SKILL });
+    assertRefused(root, `${file}: this is not the wiki-kit skill`);
+    expectFailure(process.execPath, [CLI, "update", root, "--skip-root"], "rename your skill's folder");
+  }
+
+  // An older copy, also one checked out with CRLF, and an empty file are replaced.
+  prepareScratch(root);
+  writeFiles(root, { ".agents/skills/wiki/SKILL.md": SHIPPED_SKILL.replace(/\n/g, "\r\n"), ".claude/skills/wiki/SKILL.md": "" });
+  wiki(["update", root]);
+  assertSkills(root);
+
+  // So is our own skill after an edit: another description, no frontmatter, rewrapped lines.
+  const packaged = (file) => fs.readFileSync(path.join(ROOT, "skills", "wiki", file), "utf8").replace(/\r\n/g, "\n");
+  const skill = packaged("SKILL.md");
+  const rewrap = (text, width) => text.replace(/\s+/g, " ").replace(new RegExp(`(.{1,${width}})(?: |$)`, "g"), "$1\n  ");
+  for (const edited of [
+    skill.replace(/^description: .*$/m, "description: Ours."),
+    skill.replace(/^---\n[\s\S]*?\n---\n/, ""),
+    "---\nname: wiki\ndescription: Ours.\n---\nWiki packets are generated\nretrieval artifacts.\n",
+    ...[60, 71, 80, 97].map((width) => rewrap(SHIPPED_SKILL, width)),
+  ]) {
+    writeFiles(root, { ".agents/skills/wiki/SKILL.md": edited });
+    wiki(["update", root]);
+    assertSkills(root);
+  }
+  for (const file of ["references/authoring.md", "references/recovery.md", "agents/openai.yaml"]) {
+    writeFiles(root, { [`.agents/skills/wiki/${file}`]: rewrap(packaged(file).split("\n").slice(2).join("\n"), 40) });
+    wiki(["update", root]);
+    assert(fs.readFileSync(path.join(root, ".agents/skills/wiki", file)).equals(fs.readFileSync(path.join(ROOT, "skills/wiki", file))), `update did not refresh an edited ${file}`);
+  }
+
+  // A folder linked to a place outside the repository belongs to someone else.
+  for (const linked of [".claude/skills/wiki", ".claude/skills", ".agents"]) {
+    prepareScratch(root);
+    prepareScratch(outside);
+    writeFiles(outside, { "SKILL.md": SHIPPED_SKILL, "wiki/SKILL.md": SHIPPED_SKILL, "skills/wiki/SKILL.md": SHIPPED_SKILL });
+    link(outside, path.join(root, linked));
+    const before = snapshotTree(outside);
+    assertRefused(root, "is outside the repository");
+    assert(snapshotTree(outside) === before, `install wrote through ${linked}`);
+  }
+
+  // Inside the repository a link is fine, even one to the packaged skill itself.
+  const kit = path.join(ARTIFACTS_ROOT, "verify-own-skill-kit");
+  prepareScratch(kit);
+  for (const part of ["bin", "runtime", "skills", "package.json"]) fs.cpSync(path.join(ROOT, part), path.join(kit, part), { recursive: true });
+  link(path.join(kit, "skills", "wiki"), path.join(kit, ".claude", "skills", "wiki"));
+  link(path.join(kit, ".agents", "skills"), path.join(kit, "unused"));
+  run(process.execPath, [path.join(kit, "bin", "wiki-kit.js"), "install", kit]);
+  assertSkills(kit);
+}
+
+// Makes one file operation fail, as a full disk or another program's lock would.
+const FAULTS = `
+const fs = require("fs");
+const write = fs.writeFileSync;
+for (const fault of process.env.FAULT.split(";;")) {
+  const [operation, pattern, code, partial] = fault.split("|");
+  const original = fs[operation];
+  let hit = false;
+  fs[operation] = (...args) => {
+    const file = String(args[operation === "renameSync" ? 1 : 0]).replace(/\\\\/g, "/");
+    if (hit && partial !== "always" || !new RegExp(pattern).test(file)) return original(...args);
+    hit = true;
+    if (partial === "edit") {
+      write(".claude/settings.json", "{ \\"edited\\": true }");
+      return original(...args);
+    }
+    if (partial === "cut-in-place") write(args[0], "cut", { flag: "r+" });
+    if (partial === "cut") write(args[0], String(args[1]).slice(0, 20));
+    throw Object.assign(new Error(code + ": simulated"), { code });
+  };
+}
+`;
+
+function verifyFailedWritesLeaveNothing() {
+  const root = path.join(ARTIFACTS_ROOT, "verify-half-install");
+  const settings = '{\n  "model": "user-model",\n  "env": { "A": "1" }\n}\n';
+  const files = {
+    ".claude/settings.json": settings,
+    "AGENTS.md": `# Mine\n\n${LEGACY_AGENTS_BLOCK}`,
+    "CLAUDE.md": LEGACY_CLAUDE_BLOCK,
+    ".gitattributes": "*.png binary\n# BEGIN WIKI-KIT MANAGED LINE ENDINGS\nx\n# END WIKI-KIT MANAGED LINE ENDINGS\n",
+  };
+  const reset = (more = {}) => {
+    prepareScratch(root);
+    writeFiles(root, { ...files, ...more });
+  };
+
+  for (const name of ["AGENTS.md", "CLAUDE.md", ".gitattributes", ".claude/settings.json"]) {
+    reset();
+    fs.chmodSync(path.join(root, name), 0o444);
+    // root may write to read-only files
+    if (process.getuid?.() !== 0) assertRefused(root, `wiki-kit: ${name}: `);
+    fs.chmodSync(path.join(root, name), 0o644);
+  }
+  for (const [name, more] of [[".vscode", {}], [".agents", {}], [".claude", { ".claude/settings.json": undefined }]]) {
+    prepareScratch(root);
+    writeFiles(root, Object.fromEntries(Object.entries({ ...files, ...more, [name]: "a file\n" }).filter(([, content]) => content !== undefined)));
+    assertRefused(root, "wiki-kit: ");
+  }
+
+  const preload = path.join(ARTIFACTS_ROOT, "faults.js");
+  fs.writeFileSync(preload, FAULTS);
+  const withFault = (fault) => ({ env: { ...process.env, FAULT: fault, NODE_OPTIONS: `--require "${preload.replace(/\\/g, "/")}"` } });
+  // An existing file is renamed over on POSIX and written in place on Windows.
+  const windows = process.platform === "win32";
+  for (const fault of [
+    "writeFileSync|/\\.claude/settings\\.json\\.|ENOSPC|cut",
+    "writeFileSync|/\\.gitattributes\\.|ENOSPC|cut",
+    windows ? "writeFileSync|/\\.claude/settings\\.json$|EIO|cut" : "renameSync|/\\.claude/settings\\.json$|EPERM|always",
+    "renameSync|/\\.vscode/settings\\.json$|EPERM|always",
+    "renameSync|/CLAUDE\\.md\\.|EPERM|always",
+  ]) {
+    reset();
+    assertRefused(root, "simulated", withFault(fault));
+  }
+
+  // A clean-up that fails too does not hide the cause.
+  reset();
+  expectFailure(process.execPath, [CLI, "install", root], "EIO: simulated", withFault("renameSync|/\\.vscode/settings\\.json$|EIO|always;;rmSync|\\.tmp$|EACCES|always"));
+  for (const [name, content] of Object.entries(files)) {
+    assert(fs.readFileSync(path.join(root, name), "utf8") === content, `a failed clean-up left ${name} changed`);
+  }
+
+  // An edit saved while the install runs wins.
+  reset();
+  const { env: editing } = withFault("writeFileSync|/\\.gitattributes\\.||edit");
+  expectFailure(process.execPath, [CLI, "install", root], ".claude/settings.json: ", { cwd: root, env: editing });
+  assert(fs.readFileSync(path.join(root, ".claude/settings.json"), "utf8") === '{ "edited": true }', "install overwrote an edit made meanwhile");
+  assert(fs.readFileSync(path.join(root, "AGENTS.md"), "utf8") === files["AGENTS.md"] && !fs.existsSync(path.join(root, ".mcp.json")), "install changed files although one was edited meanwhile");
+
+  // Two names for one file are not mistaken for such an edit.
+  if (!windows) {
+    reset();
+    fs.rmSync(path.join(root, "CLAUDE.md"));
+    fs.symlinkSync("AGENTS.md", path.join(root, "CLAUDE.md"));
+    wiki(["install", root]);
+    assert(fs.readFileSync(path.join(root, "CLAUDE.md"), "utf8") === "# Mine\n", "a linked CLAUDE.md was not cleaned");
+  }
+
+  // Temporary files of a killed run go; those of a running one and other names stay.
+  reset();
+  const ended = spawnSync(process.execPath, ["-e", "0"]).pid;
+  const abandoned = [`.mcp.json.wiki-kit-${ended}-0.tmp`, `.claude/skills/wiki/SKILL.md.wiki-kit-${ended}-12.tmp`];
+  const others = [`.mcp.json.wiki-kit-${process.pid}-0.tmp`, `.mcp.json.wiki-kit-${ended}.tmp`, "notes.tmp"];
+  writeFiles(root, Object.fromEntries([...abandoned, ...others].map((file) => [file, "x"])));
+  wiki(["install", root]);
+  for (const file of abandoned) assert(!fs.existsSync(path.join(root, file)), `install left ${file} of a killed run`);
+  for (const file of others) {
+    assert(fs.existsSync(path.join(root, file)), `install deleted ${file}`);
+    fs.rmSync(path.join(root, file));
+  }
+
+  // A private file stays private, also while it changes, and keeps its other names.
+  if (windows) {
+    reset();
+    const target = path.join(root, ".claude", "settings.json");
+    const linked = path.join(root, "same-file.json");
+    fs.linkSync(target, linked);
+    run("icacls", [target, "/inheritance:r", "/grant:r", `${process.env.USERNAME}:F`]);
+    run("attrib", ["+H", target]);
+    const state = () => run("icacls", [target]).stdout + run("attrib", [target]).stdout;
+    const before = state();
+    wiki(["install", root]);
+    assertEntries(root);
+    assert(state() === before, `install changed the permissions of a private file:\n${before}${state()}`);
+    assert(fs.readFileSync(linked).equals(fs.readFileSync(target)), "install broke a hard link");
+    fs.writeFileSync(target, settings, { flag: "r+" });
+    fs.truncateSync(target, settings.length);
+    assertRefused(root, "simulated", withFault("writeFileSync|/\\.claude/settings\\.json$|EIO|cut-in-place"));
+    assert(state() === before, "a failed install changed the permissions of a private file");
+  }
+  // Another program's short lock (a virus scanner, an indexer) is waited for.
+  reset();
+  wiki(["install", root], withFault(["renameSync|/\\.vscode/settings\\.json$|EPERM|once", "writeFileSync|/\\.claude/settings\\.json$|EBUSY|once"].join(";;")));
+  assertEntries(root);
+  assert(fs.readdirSync(root, { recursive: true }).every((file) => !file.endsWith(".tmp")), "install left temporary files");
+
+  if (process.platform !== "win32") {
+    reset();
+    fs.chmodSync(path.join(root, ".claude/settings.json"), 0o600);
+    fs.mkdirSync(path.join(root, "dotfiles"));
+    fs.writeFileSync(path.join(root, "dotfiles", "mcp.json"), "{}\n");
+    fs.symlinkSync("dotfiles/mcp.json", path.join(root, ".mcp.json"));
+    wiki(["install", root]);
+    assert((fs.statSync(path.join(root, ".claude/settings.json")).mode & 0o777) === 0o600, "install changed a config's file mode");
+    assert(fs.lstatSync(path.join(root, ".mcp.json")).isSymbolicLink(), "install replaced a linked config");
+    assert(readJson(path.join(root, "dotfiles", "mcp.json")).mcpServers["wiki-manager"], "install did not write through a linked config");
+  }
+}
+
+function verifyExactBlockRemoval() {
+  const crlf = (text) => text.replace(/\n/g, "\r\n");
+  const attributes = "# BEGIN WIKI-KIT MANAGED LINE ENDINGS\nwiki/**/*.md text eol=lf\n# END WIKI-KIT MANAGED LINE ENDINGS\n";
+  const before = "\n\n    code first\n\nhard break  \n\n\n";
+  const after = "\n\n    code after\n\ntail  \n\n\n";
+  assertExactEdits("blocks", {
+    "AGENTS.md": before + LEGACY_AGENTS_BLOCK + after,
+    "CLAUDE.md": crlf(`# Mine\n\n${LEGACY_CLAUDE_BLOCK}\n    code\nmore`),
+    ".gitattributes": crlf(`*.png binary\n\n${attributes}\n*.sh eol=lf\n`),
+  }, {
+    "AGENTS.md": before + after,
+    "CLAUDE.md": crlf("# Mine\n\n\n    code\nmore"),
+    ".gitattributes": crlf("*.png binary\n\n\n*.sh eol=lf\n"),
+  });
+  // The blank line old versions put before an appended block goes with it; other bytes are not decoded.
+  assertExactEdits("blocks-appended", {
+    "AGENTS.md": Buffer.from(`caf\xe9\n\n${LEGACY_AGENTS_BLOCK}`, "latin1"),
+    "CLAUDE.md": `${LEGACY_CLAUDE_BLOCK}mid\n${LEGACY_CLAUDE_BLOCK}`,
+    ".gitattributes": crlf(`*.png binary\n\n${attributes}`),
+  }, {
+    "AGENTS.md": Buffer.from("caf\xe9\n", "latin1"),
+    "CLAUDE.md": "mid\n",
+    ".gitattributes": "*.png binary\r\n",
+  });
+  const unterminated = `# T\n${MANAGED_BEGIN}\nmy text\n`;
+  assertExactEdits("blocks-unterminated", { "AGENTS.md": unterminated + LEGACY_AGENTS_BLOCK, "CLAUDE.md": unterminated }, { "AGENTS.md": unterminated, "CLAUDE.md": unterminated });
+}
+
+function verifyDoctorAndNotes() {
+  const root = path.join(ARTIFACTS_ROOT, "verify-doctor-entries");
+  prepareScratch(root);
+  const installed = wiki(["install", root]).stdout;
+  assert(installed.includes("[mcp_servers.wiki-manager]") && installed.includes("trusted") && installed.includes("opencode.json"), "install did not say how to add Codex and OpenCode");
+  wiki(["doctor", root]);
+  writeFiles(root, { ".codex/config.toml": '[mcp_servers.other]\ncommand = "x"\n', "opencode.json": "{}\n" });
+  const doctor = wiki(["doctor", root]).stdout;
+  assert(/\[info\] \.codex\/config\.toml has no wiki-manager entry/.test(doctor) && doctor.includes("startup_timeout_sec"), `doctor did not explain a missing Codex entry: ${doctor}`);
+  assert(/\[info\] opencode\.json has no wiki-manager entry/.test(doctor), "doctor did not explain a missing OpenCode entry");
+
+  writeFiles(root, {
+    ".codex/config.toml": '[mcp_servers.wiki-manager]\ncommand = "node"\nargs = ["old"]\n',
+    "opencode.json": '{ "mcp": { "wiki-manager": { "type": "local", "command": ["node", "old"] } } }\n',
+  });
+  expectFailure(process.execPath, [CLI, "doctor", root], "[fail] managed wiki-manager entries are current");
+  const updated = wiki(["update", root]).stdout;
+  assert(!updated.includes("trusted") && !updated.includes("[mcp_servers"), "update repeated the setup note for configured clients");
+  wiki(["doctor", root]);
+
+  // One client is enough: the others are only pointed out. Without any, doctor fails.
+  const clients = [".vscode/mcp.json", ".codex/config.toml", "opencode.json"];
+  const entries = Object.fromEntries(clients.map((file) => [file, fs.readFileSync(path.join(root, file))]));
+  const breakages = [() => fs.rmSync(path.join(root, ".mcp.json"), { force: true }), () => fs.writeFileSync(path.join(root, ".mcp.json"), '{ "mcpServers": {} }\n')];
+  for (const removeEntry of breakages) {
+    removeEntry();
+    for (const only of clients) {
+      for (const file of clients) fs.rmSync(path.join(root, file), { force: true });
+      writeFiles(root, { [only]: entries[only] });
+      const report = wiki(["doctor", root]).stdout;
+      assert(/\[info\] \.mcp\.json has no wiki-manager entry; Claude Code, Copilot CLI and DSH will not see the wiki tools.*wiki-kit update \./.test(report), `doctor did not explain the missing .mcp.json entry beside ${only}: ${report}`);
+    }
+    fs.rmSync(path.join(root, "opencode.json"));
+    expectFailure(process.execPath, [CLI, "doctor", root], "[fail] managed wiki-manager entries are current - .mcp.json: wiki-manager entry is missing");
+  }
+  // A VS Code file without the entry is no failure either while another client has it.
+  writeFiles(root, { ".vscode/mcp.json": '{ "servers": {} }\n', ".codex/config.toml": entries[".codex/config.toml"] });
+  assert(wiki(["doctor", root]).stdout.includes("[info] .vscode/mcp.json has no wiki-manager entry"), "doctor did not explain a missing VS Code entry");
+  writeFiles(root, { ".codex/config.toml": '[mcp_servers.wiki-manager]\ncommand = "node"\nargs = ["old"]\n' });
+  expectFailure(process.execPath, [CLI, "doctor", root], ".codex/config.toml: wiki-manager must launch");
+}
+
+// A stand-in for the Docker CLI, so service lifecycles can be tested without
+// Docker. PATH holds a placeholder for wiki-kit and the runner to find, and a
+// preload runs this script instead of it (and records which file was chosen);
+// `docker run` starts a small HTTP service that behaves like kb-service.
+const FAKE_DOCKER = {
+  "preload.js": `
+const cp = require("child_process");
+const fs = require("fs");
+const path = require("path");
+for (const name of ["spawn", "spawnSync"]) {
+  const original = cp[name];
+  cp[name] = (command, args, options) => {
+    if (!/^docker(\\.exe)?$/i.test(path.basename(command))) return original(command, args, options);
+    fs.appendFileSync(path.join(process.env.FAKE_DOCKER_STATE, "commands.log"), command + "\\n");
+    return original(process.execPath, [path.join(__dirname, "docker.js"), ...args], options);
+  };
+}
+// Ctrl-C cannot be sent portably; raise the same event once the container exists.
+if (process.env.FAKE_INTERRUPT && /wiki-kit\\.js$/.test(process.argv[1] || "")) {
+  const timer = setInterval(() => {
+    if (!fs.existsSync(path.join(process.env.FAKE_DOCKER_STATE, process.env.FAKE_INTERRUPT))) return;
+    clearInterval(timer);
+    process.emit("SIGINT", "SIGINT");
+  }, 20);
+  timer.unref();
+}
+`,
+  "docker.js": `
+const fs = require("fs");
+const path = require("path");
+const { spawn } = require("child_process");
+const state = process.env.FAKE_DOCKER_STATE;
+let args = process.argv.slice(2);
+if (args[0] === "container") args = args.slice(1);
+const option = (name) => { const at = args.indexOf(name); return at === -1 ? "" : args[at + 1]; };
+const values = (name) => args.filter((_, at) => args[at - 1] === name);
+const file = (name) => path.join(state, name);
+const load = (name) => { try { return JSON.parse(fs.readFileSync(file(name), "utf8")); } catch { return null; } };
+const fail = (message) => { console.error(message); process.exit(1); };
+fs.appendFileSync(path.join(state, "calls.log"), args.join(" ") + "\\n");
+if (args[0] === "info") console.log("fake");
+else if (args[0] === "image") console.log("[{}]");
+else if (args[0] === "run") {
+  const name = option("--name");
+  const volume = args.find((arg) => arg.endsWith(":/workspace/.kb"));
+  if (fs.existsSync(file(name))) fail("Conflict. The container name is already in use");
+  for (const other of fs.readdirSync(state)) if (load(other)?.volume === volume) fs.appendFileSync(path.join(state, "overlap.log"), name + " " + other + "\\n");
+  // The daemon finishes a request even when the client that sent it is killed.
+  const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  if (process.env.FAKE_INTERRUPT === "starting.log") {
+    spawn(process.execPath, [__filename, ...args], { detached: true, stdio: "ignore", windowsHide: true, env: { ...process.env, FAKE_INTERRUPT: "", FAKE_DELAY: "1000" } }).unref();
+    fs.writeFileSync(path.join(state, "starting.log"), "");
+    pause(10000);
+  }
+  pause(Number(process.env.FAKE_DELAY) || 0);
+  const [hostIp, port] = option("-p").split(":");
+  const service = spawn(process.execPath, [path.join(__dirname, "service.js"), port, hostIp], { detached: true, stdio: "ignore", windowsHide: true });
+  service.unref();
+  fs.writeFileSync(file(name), JSON.stringify({ pid: service.pid, hostIp, port, volume, policy: option("--restart") || "no", image: args[args.length - 1], env: values("-e"), mounts: values("-v").map((spec) => spec.match(/^(.+?):(\\/[^:]*)/).slice(1)) }));
+  console.log(name);
+} else if (args[0] === "inspect") {
+  const container = load(args[1]);
+  if (!container) fail("Error: No such object: " + args[1]);
+  const ports = { "1111/tcp": [{ HostIp: container.hostIp, HostPort: container.port }] };
+  const format = option("--format");
+  if (format.includes("Ports")) console.log(JSON.stringify(ports["1111/tcp"][0]));
+  else if (format.includes("RestartPolicy")) console.log(format.replace("{{.HostConfig.RestartPolicy.Name}}", container.policy.split(":")[0]).replace("{{.HostConfig.RestartPolicy.MaximumRetryCount}}", container.policy.split(":")[1] || "0"));
+  else console.log(JSON.stringify([{ Id: args[1], State: { Running: true, Status: "running" }, Config: { Image: container.image, Labels: {}, Env: container.env }, NetworkSettings: { Ports: ports }, Mounts: container.mounts.map(([Source, Destination]) => ({ Source, Destination })) }]));
+} else if (args[0] === "update") {
+  fs.writeFileSync(file(args[3]), JSON.stringify({ ...load(args[3]), policy: args[2] }));
+} else if (args[0] === "rm") {
+  const name = args[args.length - 1];
+  const container = load(name);
+  // Like the real CLI, \`rm -f\` succeeds for a container that does not exist.
+  if (!container) console.error("Error response from daemon: No such container: " + name);
+  else {
+    try { process.kill(container.pid); } catch {}
+    fs.rmSync(file(name));
+    console.log(name);
+  }
+}
+`,
+  "service.js": `
+const http = require("http");
+const started = Date.now();
+const mode = process.env.FAKE_INDEX || "slow";
+const stamp = "2026-01-01T00:00:00+00:00";
+let audits = 0;
+const index = () => {
+  const done = mode === "slow" && Date.now() - started > (Number(process.env.FAKE_INDEX_MS) || 2500);
+  const failed = mode === "broken" || (mode === "fail" && Date.now() - started > 1500);
+  return done
+    ? { indexing_state: "idle", last_success_utc: stamp, last_error: "", progress_processed: 2, progress_total: 2 }
+    : { indexing_state: failed ? "error" : "indexing", last_success_utc: "", last_error: failed ? "model exploded" : "", progress_processed: 1, progress_total: 2 };
+};
+http.createServer((request, response) => {
+  let body = "";
+  request.on("data", (chunk) => { body += chunk; });
+  request.on("end", () => {
+    const state = index();
+    const send = (code, value) => { response.writeHead(code, { "Content-Type": "application/json" }); response.end(JSON.stringify(value)); };
+    if (request.url === "/health") {
+      const status = state.last_success_utc ? "ok" : state.last_error ? "degraded" : "starting";
+      return send(status === "degraded" ? 503 : 200, { status, service: state.last_success_utc ? "ready" : state.indexing_state, mcp: "running", ...state });
+    }
+    if (request.method !== "POST") return send(405, {});
+    const message = JSON.parse(body);
+    if (message.id === undefined) return send(202, {});
+    if (message.method === "initialize") return send(200, { jsonrpc: "2.0", id: message.id, result: { protocolVersion: "2025-03-26", capabilities: {}, serverInfo: { name: "fake" } } });
+    const ready = Boolean(state.last_success_utc);
+    const payload = message.params.name === "wiki_search"
+      ? { results: ready ? [{ source: "a.md", relevance_score: 1 }] : [], diagnostics: ready ? {} : { message: "treat this as a knowledge gap" } }
+      : { total_files: 1, files: [], verification: { queue: ready ? ["a.md"] : [] }, audit: { status: "idle", stale: (audits += 1) === 1, last_success_utc: stamp }, index: state };
+    send(200, { jsonrpc: "2.0", id: message.id, result: { structuredContent: payload, content: [] } });
+  });
+}).listen(Number(process.argv[2]), process.argv[3]);
+setTimeout(() => process.exit(0), 60000);
+`,
+};
+
+function placeDocker(dir) {
+  writeFiles(dir, { [process.platform === "win32" ? "docker.exe" : "docker"]: "#!/bin/sh\nexit 97\n" });
+  if (process.platform !== "win32") fs.chmodSync(path.join(dir, "docker"), 0o755);
+}
+
+function fakeDocker(name, extraEnv = {}) {
+  const dir = path.join(ARTIFACTS_ROOT, "fake-docker-service");
+  const root = path.join(ARTIFACTS_ROOT, `verify-service-${name}`);
+  const state = path.join(ARTIFACTS_ROOT, `verify-service-${name}-state`);
+  prepareScratch(root);
+  prepareScratch(state);
+  writeFiles(dir, FAKE_DOCKER);
+  const bin = path.join(dir, "bin");
+  placeDocker(bin);
+  const env = {
+    ...Object.fromEntries(Object.entries(process.env).filter(([variable]) => !/^path$/i.test(variable))),
+    PATH: bin,
+    NODE_OPTIONS: `--require "${path.join(dir, "preload.js").replace(/\\/g, "/")}"`,
+    FAKE_DOCKER_STATE: state,
+    KB_CONTAINER_NAME: `fake-${name}`,
+    KB_VOLUME: `fake-${name}-data`,
+    ...extraEnv,
+  };
+  const containers = () => fs.readdirSync(state).filter((file) => !file.endsWith(".log"));
+  return {
+    root,
+    bin,
+    env,
+    containers,
+    commands: () => new Set(fs.readFileSync(path.join(state, "commands.log"), "utf8").trim().split("\n")),
+    calls: () => fs.readFileSync(path.join(state, "calls.log"), "utf8").trim().split("\n"),
+    mounts: () => JSON.parse(fs.readFileSync(path.join(state, `fake-${name}`), "utf8")).mounts.map(([, target]) => target),
+    policy: () => JSON.parse(fs.readFileSync(path.join(state, `fake-${name}`), "utf8")).policy,
+    overlapped: () => fs.existsSync(path.join(state, "overlap.log")),
+    cli: (args, more = {}) => spawnSync(process.execPath, [CLI, ...args], { cwd: ROOT, encoding: "utf8", windowsHide: true, env: { ...env, ...more }, timeout: 90000 }),
+    start: (args) => new Promise((resolve) => {
+      const child = spawn(process.execPath, [CLI, ...args], { cwd: ROOT, windowsHide: true, env, timeout: COMMAND_TIMEOUT_MS });
+      children.add(child);
+      const result = { status: null, stdout: "", stderr: "" };
+      child.stdout.on("data", (chunk) => { result.stdout += chunk; });
+      child.stderr.on("data", (chunk) => { result.stderr += chunk; });
+      child.on("close", (status) => {
+        children.delete(child);
+        resolve({ ...result, status });
+      });
+    }),
+    // Resolves when `running` has its container; fails if it ends without one.
+    containerStarted: async (running) => {
+      let ended = null;
+      running.then((result) => { ended = result; });
+      while (containers().length === 0) {
+        assert(!ended, `no container was started: ${ended?.stderr}`);
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+    },
+    dispose: () => { for (const container of containers()) run(process.execPath, [path.join(dir, "docker.js"), "rm", "-f", container], { env }); },
+  };
+}
+
+async function verifyIndexWait() {
+  // Long enough that a busy machine still finds the index unfinished.
+  const fake = fakeDocker("wait", { FAKE_INDEX_MS: "8000" });
+  try {
+    // Both at once on a cold index: each waits for the first pass, neither disturbs the other.
+    const [search, report] = await Promise.all([fake.start(["search", fake.root, "q", "--json"]), fake.start(["schema-report", fake.root, "--json"])]);
+    assert(search.status === 0 && JSON.parse(search.stdout).results.length === 1, `search answered before the index was ready: ${search.stdout}${search.stderr}`);
+    assert(/wiki index/.test(search.stderr), "search did not report on stderr that it waits for the index");
+    assert(report.status === 0 && JSON.parse(report.stdout).verification.queue.length === 1, `schema-report answered before the index was ready: ${report.stdout}${report.stderr}`);
+    assert(fake.containers().length === 0, `a temporary container was left behind: ${fake.containers()}`);
+
+    assert(fake.cli(["start", fake.root]).status === 0, "start failed");
+    const attached = fake.cli(["search", fake.root, "q"]);
+    assert(attached.status === 0 && attached.stdout.includes("1 result(s)"), `search right after start answered too early: ${attached.stdout}${attached.stderr}`);
+    assert(fake.containers().join() === "fake-wait", "search removed the managed container");
+  } finally {
+    fake.dispose();
+  }
+
+  await Promise.all([["fail", "model exploded", {}], ["broken", "model exploded", { KB_HEALTH_TIMEOUT_MS: "3000" }], ["never", "not ready", { WIKI_KIT_INDEX_TIMEOUT_MS: "1500" }]].map(async ([mode, expected, more]) => {
+    const broken = fakeDocker(`index-${mode}`, { FAKE_INDEX: mode, KB_HEALTH_TIMEOUT_MS: "8000", ...more });
+    try {
+      for (const args of [["search", broken.root, "q"], ["schema-report", broken.root]]) {
+        const result = await broken.start(args);
+        assert(result.status === 1 && result.stdout === "" && result.stderr.includes(expected), `${args[0]} did not explain an unusable index (${mode}): ${result.status} ${result.stdout}${result.stderr}`);
+        assert(broken.containers().length === 0, "a failed run left its temporary container");
+      }
+    } finally {
+      broken.dispose();
+    }
+  }));
+}
+
+async function verifyTemporaryContainer() {
+  // A session or `start` that begins meanwhile keeps its container and its own index volume.
+  const fake = fakeDocker("race");
+  try {
+    const search = fake.start(["search", fake.root, "q"]);
+    await fake.containerStarted(search);
+    assert(fake.cli(["start", fake.root]).status === 0, "start failed beside a temporary container");
+    assert((await search).status === 0, "search failed when a managed container started");
+    assert(fake.containers().join() === "fake-race", `the managed container did not survive: ${fake.containers()}`);
+    assert(!fake.overlapped(), "two containers indexed into the same volume");
+  } finally {
+    fake.dispose();
+  }
+
+  // `stop` clears what a killed run left behind, but not a container that is in use.
+  const killed = fakeDocker("killed");
+  try {
+    const leftover = { ...killed.env, KB_CONTAINER_NAME: "fake-killed-cli", KB_VOLUME: "fake-killed-data-cli" };
+    run(process.execPath, [CLI, "start", killed.root], { env: leftover });
+    assert(killed.containers().join() === "fake-killed-cli", "the leftover fixture did not start");
+    assert(killed.cli(["stop", killed.root]).status === 0 && killed.containers().length === 0, "stop left a killed run's container");
+    const search = killed.start(["search", killed.root, "q"]);
+    await killed.containerStarted(search);
+    killed.cli(["stop", killed.root]);
+    assert((await search).status === 0, "stop removed the container of a running search");
+  } finally {
+    killed.dispose();
+  }
+
+  // A killed run's lock is void even when its process id belongs to someone else now.
+  const stale = fakeDocker("stale");
+  try {
+    const lock = path.join(TEMP_ROOT, "wiki-kit-fake-stale-cli.lock");
+    const abandon = () => {
+      fs.writeFileSync(lock, String(process.pid));
+      const old = new Date(Date.now() - 5 * 60000);
+      fs.utimesSync(lock, old, old);
+    };
+    abandon();
+    const search = stale.start(["search", stale.root, "q"]);
+    const waited = setTimeout(() => { for (const child of children) child.kill(); }, 30000);
+    const started = Date.now();
+    let refreshed = 0;
+    let ended = false;
+    search.then(() => { ended = true; });
+    while (!ended) {
+      // Backdating the lock shows whether its owner keeps it fresh.
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      try {
+        if (fs.readFileSync(lock, "utf8") === String(process.pid)) continue;
+        if (refreshed === 0) {
+          fs.utimesSync(lock, new Date(started - 60000), new Date(started - 60000));
+          refreshed = 1;
+        } else if (fs.statSync(lock).mtimeMs >= started) refreshed = 2;
+      } catch {}
+    }
+    clearTimeout(waited);
+    assert((await search).status === 0, "a lock left by a killed run blocked search");
+    assert(refreshed === 2, "a running search did not keep its lock fresh");
+    assert(!fs.existsSync(lock), "search left its lock behind");
+  } finally {
+    stale.dispose();
+  }
+
+  const interrupted = fakeDocker("int");
+  try {
+    // Once while the service runs, once while `docker run` is still creating it.
+    for (const moment of ["fake-int-cli", "starting.log"]) {
+      const result = interrupted.cli(["search", interrupted.root, "q"], { FAKE_INTERRUPT: moment });
+      assert(result.status === 130, `an interrupted search exited with ${result.status}: ${result.stdout}${result.stderr}`);
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1500);
+      assert(interrupted.containers().length === 0, `Ctrl-C left the temporary container running (${moment})`);
+    }
+    assert(interrupted.cli(["search", interrupted.root, "q"]).status === 0, "search failed after an interrupted run");
+  } finally {
+    interrupted.dispose();
+  }
+}
+
+function verifyRestartPolicyKept() {
+  const fake = fakeDocker("policy", { FAKE_INDEX: "slow" });
+  try {
+    fake.cli(["start", fake.root, "--keep-warm"]);
+    assert(fake.policy() === "unless-stopped", "--keep-warm did not set the restart policy");
+    assert(fake.cli(["restart", fake.root]).status === 0 && fake.policy() === "unless-stopped", "restart dropped the keep-warm policy");
+    const update = fake.cli(["update", fake.root], { WIKI_KIT_SKIP_DOCKER: "", KB_IMAGE: "fake/newer:1" });
+    assert(update.stdout.includes("Stopping fake-policy") && fake.policy() === "unless-stopped", `update dropped the keep-warm policy: ${update.stdout}${update.stderr}`);
+    fake.cli(["stop", fake.root]);
+    fake.cli(["start", fake.root]);
+    assert(fake.policy() === "no", "a new container must not restart by itself");
+
+    // The checkout becomes a worktree: the runner replaces the container to mount its git data.
+    fake.cli(["start", fake.root, "--keep-warm"]);
+    const common = path.join(fake.root, "..", "verify-service-policy-git");
+    prepareScratch(common);
+    writeFiles(common, { "HEAD": "ref: refs/heads/x\n", "objects/.keep": "", "config": `[core]\n\tworktree = ${fake.root.replace(/\\/g, "/")}\n` });
+    fs.writeFileSync(path.join(fake.root, ".git"), `gitdir: ${common}\n`);
+    assert(fake.cli(["search", fake.root, "q"]).status === 0 && fake.mounts().includes("/repository-git"), "search did not replace a container without the worktree's git data");
+    assert(fake.policy() === "unless-stopped", "search dropped the keep-warm policy when the container was replaced");
+  } finally {
+    fake.dispose();
+  }
+}
+
+// The marker file comes with the repository, so it may not name just any image.
+function verifyOldImageRemoval() {
+  const fake = fakeDocker("rmi", { WIKI_KIT_SKIP_DOCKER: "" });
+  const repository = DEFAULT_IMAGE.slice(0, DEFAULT_IMAGE.lastIndexOf(":"));
+  try {
+    for (const defaultImage of [
+      "postgres:16", "--force", `-f ${repository}:0.0.1`, repository, `${repository}-other:1`, `other/${repository}:1`,
+      `${repository}:1 postgres:16`, `${repository}:1\npostgres:16`, [`${repository}:1`], DEFAULT_IMAGE,
+    ]) {
+      writeFiles(fake.root, { ".agents/.wiki-kit-install.json": JSON.stringify({ packageName: PACKAGE_METADATA.name, defaultImage }) });
+      assert(fake.cli(["update", fake.root]).status === 0, "update failed beside a strange marker");
+      const removed = fake.calls().filter((call) => call.startsWith("rmi"));
+      assert(removed.length === 0, `update removed the image a marker named (${JSON.stringify(defaultImage)}): ${removed}`);
+    }
+    writeFiles(fake.root, { ".agents/.wiki-kit-install.json": SHIPPED[".wiki-kit-install.json"] });
+    const update = fake.cli(["update", fake.root]);
+    assert(fake.calls().includes(`rmi -- ${repository}:0.0.1`) && update.stdout.includes(`Removed old image ${repository}:0.0.1`), "update did not remove its own old image");
+  } finally {
+    fake.dispose();
+  }
+}
+
+// A session with another bind address must not take the container from the others.
+function verifyChangedBindAddress() {
+  const fake = fakeDocker("bind", { KB_ALLOW_NETWORK_EXPOSURE: "1", WIKI_KIT_SKIP_DOCKER: "" });
+  const other = { KB_BIND_ADDRESS: "127.0.0.2" };
+  const explained = (output) => /published on 127\.0\.0\.1, but this session is configured for 127\.0\.0\.2.*restart \.` with that setting\./.test(output);
+  try {
+    assert(fake.cli(["start", fake.root]).status === 0, "start failed");
+    for (const args of [["start"], ["start", "--keep-warm"], ["search", "q"]]) {
+      const result = fake.cli([args[0], fake.root, ...args.slice(1)], other);
+      assert(result.status === 1 && explained(result.stderr), `${args.join(" ")} did not explain the changed address: ${result.stderr}`);
+    }
+    const update = fake.cli(["update", fake.root], other);
+    assert(update.status === 0 && explained(update.stderr), `update did not explain the changed address: ${update.stderr}`);
+    assert(!/Docker is available/.test(update.stderr), `update blamed Docker for the changed address: ${update.stderr}`);
+    assert(fake.policy() === "no" && !fake.calls().some((call) => call.startsWith("rm ")), "a refused start touched the running container");
+    // Other systems answer on all of 127.0.0.0/8.
+    if (process.platform !== "darwin") {
+      assert(fake.cli(["restart", fake.root], other).status === 0, "restart did not apply the changed address");
+      assert(fake.cli(["start", fake.root], other).status === 0, "start failed after restart applied the address");
+    }
+  } finally {
+    fake.dispose();
+  }
+}
+
+// A repository controls its own files and, through npx, node_modules/.bin on PATH.
+function verifyDockerFromPath() {
+  const fake = fakeDocker("planted", { KB_IMAGE: "fake/image:1" });
+  try {
+    const planted = path.join(fake.root, "node_modules", ".bin");
+    placeDocker(fake.root);
+    placeDocker(planted);
+    const env = { WIKI_KIT_SKIP_DOCKER: "", PATH: ["", ".", fake.root, planted, fake.env.PATH].join(path.delimiter) };
+    for (const args of [["install"], ["status"], ["doctor", "--live"], ["restart", "--keep-warm"], ["update"], ["pull"], ["stop"], ["search", "q"], ["schema-report"]]) {
+      const [command, ...rest] = args;
+      spawnSync(process.execPath, [CLI, command, ".", ...rest], { cwd: fake.root, env: { ...fake.env, ...env }, encoding: "utf8", windowsHide: true, timeout: 90000 });
+      const chosen = [...fake.commands()];
+      assert(chosen.length === 1 && path.dirname(chosen[0]) === fake.bin, `${command} did not take docker from PATH: ${chosen}`);
+    }
+
+    // Without any docker on PATH the planted one is still not used.
+    const bare = { ...env, PATH: [fake.root, planted].join(path.delimiter) };
+    const update = fake.cli(["update", fake.root], bare);
+    assert(update.status === 0 && update.stderr.includes("Docker is not reachable"), `a missing docker CLI failed the update: ${update.stderr}`);
+    assert(fake.cli(["status", fake.root], bare).stdout.includes("(not running)"), "status failed without a docker CLI");
+    assert(fake.cli(["doctor", fake.root], bare).stdout.includes("[fail] Docker CLI is available"), "doctor did not report the missing docker CLI");
+    assert(fake.commands().size === 1, `a planted docker was used: ${[...fake.commands()]}`);
+  } finally {
+    fake.dispose();
+  }
+}
+
+async function main() {
   // Installer/package behavior only; DSH runtime and live Docker checks have
   // dedicated verify-dsh-mcp.js and verify-runner.js entrypoints.
   const scenarios = [
@@ -686,12 +1576,30 @@ function main() {
     ["migration from older installs and retired AGENTS.md text", verifyLegacyMigration],
     ["docker provisioning is optional and non-fatal", verifyDockerProvisioning],
     ["published package assets and APM layout", verifyPublishedPackage],
+    ["JSON configs change only the launcher, byte for byte", verifyExactJsonEdits],
+    ["Codex TOML changes only the launcher, byte for byte", verifyExactTomlEdits],
+    ["an unusable config stops the install before any write", verifyInvalidConfigsStopEarly],
+    ["user files named like old wiki-kit files survive", verifyUserFilesSurvive],
+    ["user files that mention wiki-kit survive", verifyLookalikesSurvive],
+    ["a user's own wiki skill is never overwritten", verifyOwnWikiSkill],
+    ["a failed write leaves the repository as it was", verifyFailedWritesLeaveNothing],
+    ["retired blocks are cut byte for byte", verifyExactBlockRemoval],
+    ["doctor and install explain missing client entries", verifyDoctorAndNotes],
+    ["search and schema-report wait for the index", verifyIndexWait],
+    ["temporary containers never disturb the managed one", verifyTemporaryContainer],
+    ["restart and update keep the restart policy", verifyRestartPolicyKept],
+    ["only our own old images are removed", verifyOldImageRemoval],
+    ["a changed bind address is explained and applied by restart", verifyChangedBindAddress],
+    ["docker comes from PATH, never from the repository", verifyDockerFromPath],
   ];
   for (const [name, verify] of scenarios) {
-    verify();
+    await verify();
     console.log(`verify: ${name}: ok`);
   }
   console.log("verify: ok");
 }
 
-main();
+main().then(() => process.exit(0), (error) => {
+  console.error(`verify: ${error.stack}`);
+  process.exit(1);
+});

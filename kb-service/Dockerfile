@@ -31,6 +31,12 @@ COPY --from=deps /opt/venv /opt/venv
 # lines so the layer stays cacheable until the dependencies change.
 RUN python -c "from chromadb.utils import embedding_functions as e; e.ONNXMiniLM_L6_V2()._download_model_if_not_exists()"
 
+# The service runs as root while the mounted repository belongs to the host
+# user; without this, git refuses it ("dubious ownership") and commit checks
+# silently stop. Only the mount point is trusted. A worktree's git directory,
+# passed through GIT_DIR and GIT_WORK_TREE, needs no exception.
+RUN git config --system --add safe.directory /repository
+
 ARG VCS_REF=unknown
 ARG BUILD_DATE=unknown
 ARG VERSION=0.0.0

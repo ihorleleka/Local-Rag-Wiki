@@ -4,11 +4,13 @@ import importlib
 import json
 import os
 import sqlite3
+import stat
 import subprocess
 import sys
 import types
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import date, timedelta
 from pathlib import Path
 from threading import Barrier
@@ -21,6 +23,8 @@ if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
 sys.path.insert(0, str(ROOT / "tests"))
+import frontmatter as real_frontmatter  # noqa: E402  (before any test installs the fake)
+
 from support_tmp import TemporaryDirectory  # noqa: E402
 from kb_service.store import STORE_VERSION, IndexStore  # noqa: E402
 
@@ -30,6 +34,10 @@ class DummyCollection:
         self.add_calls = []
         self.delete_calls = []
         self.query_calls = []
+        self.update_calls = []
+
+    def update(self, **kwargs):
+        self.update_calls.append(kwargs)
 
     def add(self, **kwargs):
         self.add_calls.append(kwargs)
@@ -70,6 +78,9 @@ class DummyProvider:
     @property
     def max_input_tokens(self):
         return 256
+
+    def is_ordinary_word(self, word):
+        return True
 
     def token_count(self, text):
         return len(text.split()) + 2
@@ -702,9 +713,10 @@ Verify stale notes before applying them.
         assert packet is not None
         self.assertEqual(packet.schema_health, "complete")
         self.assertEqual(packet.freshness_state, "unknown")
-        self.assertEqual(packet.evidence_state, "missing")
+        # A glossary has no Evidence section to fill in; the bad date is its only gap.
+        self.assertEqual(packet.evidence_state, "not_required")
         self.assertTrue(packet.verification_required)
-        self.assertIn("evidence not provided", packet.gaps)
+        self.assertEqual(packet.gaps, [])
 
     REFERENCE_BODY = """# Owner
 
@@ -1775,19 +1787,38 @@ class WikiPathSafetyTests(unittest.TestCase):
 
 
 class MemoryCollection:
+    """Keeps Chroma's rules: ``add`` skips ids it has, ``update`` merges metadata."""
+
     def __init__(self):
         self.records = {}
 
     def add(self, ids, embeddings=None, documents=None, metadatas=None):
         for position, record_id in enumerate(ids):
-            self.records[record_id] = (documents[position], metadatas[position])
+            self.records.setdefault(record_id, (documents[position], metadatas[position]))
 
-    def delete(self, ids):
-        for record_id in ids:
-            self.records.pop(record_id, None)
+    def update(self, ids, metadatas):
+        for record_id, metadata in zip(ids, metadatas):
+            if record_id in self.records:
+                document, old = self.records[record_id]
+                self.records[record_id] = (document, {**old, **metadata})
 
-    def get(self, **kwargs):
-        return {"ids": [], "documents": [], "metadatas": []}
+    def delete(self, ids=None, where=None):
+        sources = where["source_file"]["$in"] if where else ()
+        for record_id, (_, metadata) in list(self.records.items()):
+            if record_id in (ids or ()) or metadata["source_file"] in sources:
+                del self.records[record_id]
+
+    def get(self, ids=None, include=None):
+        found = [i for i in (self.records if ids is None else ids) if i in self.records]
+        return {
+            "ids": found,
+            "documents": [self.records[i][0] for i in found],
+            "metadatas": [self.records[i][1] for i in found],
+        }
+
+    def query(self, query_embeddings=None, n_results=None, include=None, where=None):
+        got = self.get()
+        return {**{key: [value] for key, value in got.items()}, "distances": [[0.2] * len(got["ids"])]}
 
     def count(self):
         return len(self.records)
@@ -2130,7 +2161,7 @@ class VerificationStateTests(unittest.TestCase):
     @staticmethod
     def packet(index, rel: str = "n.md") -> dict:
         found = None
-        for call in index.collection.add_calls:
+        for call in [*index.collection.add_calls, *index.collection.update_calls]:
             for meta in call["metadatas"]:
                 if meta.get("record_type") == "packet" and meta["source_file"] == rel:
                     found = json.loads(meta["context_packet"])
@@ -2375,9 +2406,15 @@ class VerificationStateTests(unittest.TestCase):
             self.assertEqual(self.state(index)["reasons"], [])
             (root / "src" / "a.py").write_text("a = 2\n", encoding="utf-8")
             self.commit_all(root, "change a")
+            embeds = len(index.provider.embed_calls)
             result = index.reindex()
             self.assertEqual(result["changed"], 1)
             self.assertEqual(self.state(index)["reasons"], ["evidence_changed"])
+            # The text did not change, so its vectors stay and only the packet moves.
+            self.assertEqual(self.packet(index)["verification_reasons"], ["evidence_changed"])
+            self.assertEqual(len(index.provider.embed_calls), embeds)
+            self.assertEqual(self.state(index)["changed_anchors"], ["src/a.py"])
+            self.assertEqual(index.reindex()["changed"], 0)
 
     def test_unrelated_commit_does_not_reprocess_verified_notes(self) -> None:
         with TemporaryDirectory() as tmpdir:
@@ -2433,6 +2470,839 @@ class VerificationStateTests(unittest.TestCase):
                 self.assertEqual(inspector.resolve_commit(base), base)
                 self.assertIsNone(inspector.resolve_commit("deadbeef"))
             self.assertEqual(len([c for c in calls if c[0] == "rev-parse"]), 2)
+
+
+NOTE = """---
+id: {id}
+kind: {kind}
+status: active
+last_verified: {verified}
+---
+# {id}
+
+## Use this when
+Working on {id}.
+
+## Rule
+{text}
+
+## Do
+- it
+
+## Do not
+- skip it
+
+## Evidence
+- src/a.py
+
+## Retrieval hints
+- {id}
+"""
+
+
+def note(note_id: str, text: str = "Original text.", kind: str = "rule", verified: str | None = None) -> str:
+    return NOTE.format(id=note_id, text=text, kind=kind, verified=verified or date.today().isoformat())
+
+
+class RealFrontmatterTestCase(unittest.TestCase):
+    """An index with the real frontmatter parser over an in-memory Chroma."""
+
+    def setUp(self) -> None:
+        install_fakes()
+        sys.modules["frontmatter"] = real_frontmatter
+        sys.modules.pop("kb_service.indexer", None)
+        self.indexer_module = importlib.import_module("kb_service.indexer")
+        self.client = MemoryClient()
+        patcher = patch.object(self.indexer_module, "chromadb", types.SimpleNamespace(
+            PersistentClient=lambda path: self.client
+        ))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.wiki = self.root / "wiki"
+        self.wiki.mkdir()
+        (self.root / "src").mkdir()
+        (self.root / "src" / "a.py").write_text("a = 1\n", encoding="utf-8")
+
+    def make_index(self, **overrides):
+        settings = dict(
+            wiki_root=self.wiki,
+            repository_root=self.root,
+            kb_root=self.root / "kb",
+            embedding_model="dummy",
+            staleness_days=90,
+            chunk_tokens=32,
+            top_k=8,
+            min_relevance=0.35,
+            merge_adjacent_window=0,
+            embedding_batch_size=2,
+        )
+        index = self.indexer_module.KnowledgeIndex(types.SimpleNamespace(**{**settings, **overrides}))
+        self.addCleanup(index.close)
+        return index
+
+    def write(self, rel: str, content: str | bytes) -> None:
+        path = self.wiki / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content if isinstance(content, bytes) else content.encode("utf-8"))
+
+    def stored(self, index) -> dict[str, str]:
+        """Every stored text by id; the manifest must name exactly these."""
+        records = index.collection.records
+        named = {i for record in index._read_manifest()["files"].values() for i in record["chunk_ids"]}
+        self.assertEqual(set(records), named)
+        return {record_id: document for record_id, (document, _) in records.items()}
+
+    def fail_embedding_at(self, index, call: int):
+        real = index.provider.embed
+        calls = []
+
+        def embed(texts):
+            calls.append(texts)
+            if len(calls) == call:
+                raise RuntimeError("embedding failed")
+            return real(texts)
+
+        return patch.object(index.provider, "embed", embed)
+
+
+class InvalidNoteTests(RealFrontmatterTestCase):
+    INVALID = {
+        "yaml.md": (b"---\nid: x\ntitle: Foo: bar\n---\n# T\n", "invalid_frontmatter", "line 3"),
+        "at.md": (b"---\nowner: @team\n---\n# T\n", "invalid_frontmatter", "line 2"),
+        "date.md": (b"---\nlast_verified: 2026-13-45\n---\n# T\n", "invalid_frontmatter", "month"),
+        "key.md": (b"---\n404: x\n---\n# T\n", "invalid_frontmatter", "keys"),
+        "cycle.md": (b"---\na: &a [*a]\n---\n# T\n", "invalid_frontmatter", "nested"),
+        "bytes.md": ("---\nid: x\n---\n# Caf\u00e9\n".encode("latin-1"), "unreadable_note", "UTF-8"),
+        "digits.md": (b"---\nid: x\nsize: 0x" + b"f" * 5000 + b"\n---\n# T\n", "unindexable_note", "digits"),
+    }
+
+    def assert_reported(self, index, expected: set[str]) -> None:
+        invalid = index.invalid_notes()
+        self.assertEqual(set(invalid), expected)
+        report = index.schema_report()
+        files = {entry["source_file"]: entry for entry in report["files"]}
+        for rel in expected:
+            _, code, text = self.INVALID[rel]
+            self.assertIn(text, invalid[rel])
+            self.assertNotIn(self.root.name, invalid[rel])
+            self.assertLess(len(invalid[rel]), 200)
+            self.assertEqual(
+                [(issue["severity"], issue["code"]) for issue in files[rel]["issues"]], [("error", code)]
+            )
+            self.assertIn(invalid[rel], files[rel]["issues"][0]["message"])
+        self.assertEqual(report["summary"]["files_with_errors"], len(expected))
+
+    def test_invalid_notes_are_skipped_and_reported(self) -> None:
+        self.write("a.md", note("a"))
+        self.write("z.md", note("z"))
+        for rel, (content, _, _) in self.INVALID.items():
+            self.write(rel, content)
+        index = self.make_index()
+        self.assertEqual(index.invalid_notes(), {})
+        result = index.reindex()
+        self.assertEqual((result["changed"], result["total_files"]), (2, 2))
+        self.assertEqual(index.list_docs(), ["a.md", "z.md"])
+        self.assert_reported(index, set(self.INVALID))
+        self.assertEqual(index.schema_report()["total_files"], 9)
+
+    def test_an_entry_goes_with_its_note_and_returns_when_it_is_fixed(self) -> None:
+        for targeted in (True, False):
+            with self.subTest(targeted=targeted):
+                self.write("a.md", note("a"))
+                self.write("yaml.md", note("y", "Good text."))
+                index = self.make_index()
+                run = (lambda: index.reindex_paths({"yaml.md"})) if targeted else index.reindex
+                index.reindex()
+                self.write("yaml.md", self.INVALID["yaml.md"][0])
+                self.assertEqual(run()["removed"], 1)
+                self.assertEqual(index.list_docs(), ["a.md"])
+                self.assertFalse([i for i in self.stored(index) if i.startswith("yaml.md")])
+                self.assertEqual(index.store.lexical_search(["good"], 5), [])
+                self.assert_reported(index, {"yaml.md"})
+
+                self.write("yaml.md", note("y", "Good text."))
+                run()
+                self.assertEqual(index.invalid_notes(), {})
+                self.assertEqual(index.list_docs(), ["a.md", "yaml.md"])
+
+                self.write("yaml.md", self.INVALID["yaml.md"][0])
+                run()
+                (self.wiki / "yaml.md").unlink()
+                run()
+                self.assertEqual(index.invalid_notes(), {})
+
+    def test_a_targeted_pass_keeps_other_invalid_notes(self) -> None:
+        self.write("a.md", note("a"))
+        self.write("yaml.md", self.INVALID["yaml.md"][0])
+        index = self.make_index()
+        index.reindex()
+        self.write("a.md", note("a", "Changed."))
+        self.assertEqual(index.reindex_paths({"a.md"})["changed"], 1)
+        self.assertEqual(set(index.invalid_notes()), {"yaml.md"})
+
+    def test_nested_keys_that_are_not_text_do_not_stop_the_index(self) -> None:
+        self.write("ports.md", "---\nid: p\nports: {80: http, https: 443, 2026-01-01: x}\n---\n# Ports\n\nText.\n")
+        index = self.make_index()
+        index.reindex()
+        self.assertEqual(index.invalid_notes(), {})
+        ports = index._read_manifest()["files"]["ports.md"]["frontmatter"]["ports"]
+        self.assertEqual(ports, {"80": "http", "https": 443, "2026-01-01": "x"})
+
+    def test_byte_order_mark_does_not_hide_frontmatter(self) -> None:
+        self.write("bom.md", b"\xef\xbb\xbf" + note("bom").encode("utf-8"))
+        index = self.make_index()
+        index.reindex()
+        self.assertEqual(index._read_manifest()["files"]["bom.md"]["frontmatter"]["id"], "bom")
+        self.assertEqual(index.schema_report()["files"][0]["note_id"], "bom")
+
+
+@contextmanager
+def held(path: Path):
+    """Keep a file unreadable the way the system does it: a real lock, or no permission."""
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+
+        create = ctypes.WinDLL("kernel32", use_last_error=True).CreateFileW
+        create.restype = wintypes.HANDLE
+        create.argtypes = [
+            wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+            wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+        ]
+        # GENERIC_READ, shared with nobody, OPEN_EXISTING
+        handle = create(str(path), 0x80000000, 0, None, 3, 0, None)
+        if handle == wintypes.HANDLE(-1).value:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            yield
+        finally:
+            close = ctypes.WinDLL("kernel32").CloseHandle
+            close.argtypes = [wintypes.HANDLE]
+            close(handle)
+    else:
+        mode = stat.S_IMODE(path.stat().st_mode)
+        path.chmod(0)
+        try:
+            yield
+        finally:
+            path.chmod(mode)
+
+
+@unittest.skipIf(getattr(os, "geteuid", lambda: 1)() == 0, "root can read every file")
+class TemporarilyUnreadableNoteTests(RealFrontmatterTestCase):
+    """Editors, virus scanners and sync clients hold files for a moment."""
+
+    def runs(self, index):
+        yield "full", index.reindex
+        yield "targeted", lambda: index.reindex_paths({"a.md", "b.md"})
+
+    def test_its_entry_stays_and_other_notes_are_indexed(self) -> None:
+        self.write("a.md", note("a", "Original text."))
+        self.write("b.md", note("b"))
+        index = self.make_index()
+        index.reindex()
+        for name, run in self.runs(index):
+            with self.subTest(name):
+                self.write("a.md", note("a", "Original text."))
+                run()
+                before = {i: text for i, text in self.stored(index).items() if i.startswith("a.md")}
+                self.write("a.md", note("a", f"Edited {name}."))
+                self.write("b.md", note("b", f"Edited {name}."))
+                with held(self.wiki / "a.md"):
+                    result = run()
+                    report = index.schema_report()
+                self.assertEqual((result["changed"], result["removed"]), (1, 0))
+                stored = self.stored(index)
+                self.assertEqual({i: t for i, t in stored.items() if i.startswith("a.md")}, before)
+                self.assertTrue([t for i, t in stored.items() if i.startswith("b.md") and f"Edited {name}." in t])
+                self.assertEqual(index.store.lexical_search(["original"], 5)[0][0].split("::")[0], "a.md")
+
+                self.assertEqual(index.unreadable_notes(), {"a.md"})
+                reason = index.invalid_notes()["a.md"]
+                self.assertIn("temporarily unreadable: Permission denied", reason)
+                self.assertIn("last indexed text", reason)
+                self.assertNotIn(self.root.name, reason)
+                entry = next(file for file in report["files"] if file["source_file"] == "a.md")
+                self.assertEqual([issue["code"] for issue in entry["issues"]], ["temporarily_unreadable"])
+                self.assertNotIn("not indexed", entry["issues"][0]["message"])
+
+                # Nothing about the file changed when it was released; the retry finds it.
+                self.assertEqual(index.reindex_paths({"a.md"})["changed"], 1)
+                self.assertEqual((index.unreadable_notes(), index.invalid_notes()), (set(), {}))
+                self.assertTrue([t for t in self.stored(index).values() if f"Edited {name}." in t])
+
+    def test_a_note_never_indexed_is_kept_for_the_retry(self) -> None:
+        self.write("a.md", note("a"))
+        self.write("b.md", note("b"))
+        index = self.make_index()
+        with held(self.wiki / "a.md"):
+            self.assertEqual(index.reindex()["changed"], 1)
+            self.assertEqual(index.list_docs(), ["b.md"])
+            self.assertEqual(index.unreadable_notes(), {"a.md"})
+            self.assertNotIn("last indexed text", index.invalid_notes()["a.md"])
+            index.reindex_paths({"b.md"})
+            self.assertEqual(index.unreadable_notes(), {"a.md"}, "other work does not forget it")
+        index.reindex_paths({"a.md"})
+        self.assertEqual(index.list_docs(), ["a.md", "b.md"])
+
+    def test_a_deleted_note_is_no_longer_waited_for(self) -> None:
+        self.write("a.md", note("a"))
+        index = self.make_index()
+        index.reindex()
+        with held(self.wiki / "a.md"):
+            index.reindex()
+        (self.wiki / "a.md").unlink()
+        index.reindex_paths({"a.md"})
+        self.assertEqual((index.unreadable_notes(), index.list_docs()), (set(), []))
+
+    def test_a_restart_while_or_after_a_note_is_held(self) -> None:
+        for still_held in (True, False):
+            with self.subTest(still_held=still_held):
+                self.write("a.md", note("a", "Original text."))
+                index = self.make_index()
+                index.reindex()
+                self.write("a.md", note("a", "Edited text."))
+                with held(self.wiki / "a.md"):
+                    index.reindex()
+                    index.close()
+                    index = self.make_index()
+                    if still_held:
+                        index.reindex()
+                        self.assertEqual(index.list_docs(), ["a.md"])
+                        self.assertEqual(index.unreadable_notes(), {"a.md"})
+                index.reindex()
+                self.assertTrue([text for text in self.stored(index).values() if "Edited text." in text])
+
+    def test_a_note_held_after_an_interrupted_pass_is_still_repaired(self) -> None:
+        self.write("a.md", note("a", "Original text, " * 30))
+        index = self.make_index()
+        index.reindex()
+        before = self.stored(index)
+        self.write("a.md", note("a", "Edited text, " * 30))
+        with self.fail_embedding_at(index, 3), self.assertRaises(RuntimeError):
+            index.reindex()
+        self.write("a.md", note("a", "Original text, " * 30))
+        for run in (index.reindex, lambda: index.reindex_paths({"a.md"})):
+            with held(self.wiki / "a.md"):
+                run()
+        index.reindex()  # the text is the one in the manifest, its vectors are not
+        self.assertEqual(self.stored(index), before)
+
+    def test_a_rebuild_from_nothing_waits_for_a_held_note(self) -> None:
+        self.write("a.md", note("a"))
+        self.write("b.md", note("b"))
+        index = self.make_index()
+        index.reindex()
+        with held(self.wiki / "a.md"):
+            index._reset_vector_store()
+            index.reindex()
+            self.assertEqual((index.list_docs(), index.unreadable_notes()), (["b.md"], {"a.md"}))
+        index.reindex_paths({"a.md"})
+        self.assertEqual(index.list_docs(), ["a.md", "b.md"])
+
+    def test_relations_of_a_held_note_are_named_as_unchecked(self) -> None:
+        self.write("a.md", note("a"))
+        self.write("b.md", note("b"))
+        index = self.make_index()
+        with held(self.wiki / "b.md"):
+            self.assertEqual(index.delete_doc("a.md")["unchecked_notes"], ["b.md"])
+
+
+class OneNoteOrAllTests(RealFrontmatterTestCase):
+    """What goes wrong with one note stays with it; what every note needs still fails the pass."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.write("a.md", note("a"))
+        self.write("odd.md", note("odd"))
+        self.write("z.md", note("z"))
+        self.index = self.make_index()
+
+    def raise_for_odd(self, target, name, error):
+        real = getattr(target, name)
+
+        def method(*args, **kwargs):
+            if "odd" in repr(args) + repr(kwargs):
+                raise error
+            return real(*args, **kwargs)
+
+        return patch.object(target, name, method)
+
+    def test_any_failure_to_build_one_entry_belongs_to_that_note(self) -> None:
+        secret = str(self.wiki / "odd.md")
+        for error in (
+            ValueError("embedded null byte"), KeyError("x"), TypeError(f"bad {secret}"), AssertionError(),
+            RecursionError("maximum recursion depth exceeded"), OSError(7, "Argument list too long", secret),
+            UnicodeEncodeError("utf-8", "\ud800", 0, 1, "surrogates not allowed"),
+        ):
+            for run in (self.index.reindex, lambda: self.index.reindex_paths({"a.md", "odd.md", "z.md"})):
+                with self.subTest(error=error):
+                    self.write("odd.md", note("odd", f"Edited before {error!r} {run}."))
+                    with self.raise_for_odd(self.index, "compile_context_packet", error):
+                        with self.assertLogs("kb_service.indexer", level="WARNING"):
+                            run()
+                        report = self.index.schema_report()
+                    self.assertEqual(self.index.list_docs(), ["a.md", "z.md"])
+                    self.assertEqual(set(self.index.invalid_notes()), {"odd.md"})
+                    self.assertIn(type(error).__name__, self.index.invalid_notes()["odd.md"])
+                    self.assertNotIn(self.root.name, self.index.invalid_notes()["odd.md"])
+                    self.assertEqual(self.index.unreadable_notes(), set())
+                    codes = {f["source_file"]: [i["code"] for i in f["issues"]] for f in report["files"]}
+                    self.assertEqual(codes["odd.md"], ["unindexable_note"])
+                    self.index.reindex()
+                    self.assertEqual(self.index.invalid_notes(), {})
+
+    def test_a_shared_part_that_fails_still_fails_the_pass(self) -> None:
+        def failing(target, name, error):
+            return patch.object(target, name, Mock(side_effect=error))
+
+        index = self.index
+        index.reindex()
+        before = self.stored(index)
+        self.write("odd.md", note("odd", "Edited."))
+        compile_packet = "compile_context_packet"
+        for case in (
+            failing(index.provider, "embed", RuntimeError("model")),
+            failing(index.provider, "token_count", ValueError("tokenizer")),
+            failing(index, compile_packet, MemoryError()),
+            failing(index, compile_packet, sqlite3.OperationalError("disk I/O error")),
+            failing(index, compile_packet, OSError(28, "No space left on device")),
+            failing(index, compile_packet, OSError(24, "Too many open files")),
+            failing(index.store, "mark_unfinished", sqlite3.OperationalError("database or disk is full")),
+            failing(index.collection, "add", RuntimeError("vector store")),
+        ):
+            with self.subTest(case=case.attribute), case, self.assertRaises(Exception):
+                index.reindex()
+            self.assertEqual(index.list_docs(), ["a.md", "odd.md", "z.md"])
+            self.assertEqual(index.invalid_notes(), {})
+        index.reindex()
+        self.assertTrue([text for text in self.stored(index).values() if "Edited." in text])
+        self.assertEqual(set(before) - set(self.stored(index)), set())
+
+    def test_odd_commits_and_numbers_do_not_stop_the_others(self) -> None:
+        subprocess.run(["git", "init", "-q", str(self.root)], check=True, capture_output=True)
+        block = '---\nid: c\nverification:\n  result: confirmed\n  commit: {}\n---\n# C\n\n## Evidence\n- src/a.py\n'
+        for value in ('"\\0"', '"' + "a" * 200_000 + '"', "0x" + "f" * 5000, "!!binary aGk=", "{a: 1}", '"\\ud800"'):
+            self.write("odd.md", block.format(value))
+            with self.subTest(value=value[:12]):
+                self.index.reindex()
+                self.index.verification_queue()
+                self.index.schema_report()
+                self.assertLessEqual({"a.md", "z.md"}, set(self.index.list_docs()))
+
+    @unittest.skipIf(os.name == "nt", "Windows names are always text")
+    def test_a_file_name_that_is_not_text_is_named_readably(self) -> None:
+        name = os.fsencode(str(self.wiki)) + b"/caf\xe9.md"
+        with open(name, "wb") as stream:
+            stream.write(note("x").encode())
+        self.index.reindex()
+        self.index.reindex_paths({"a.md"})
+        self.assertEqual(list(self.index.invalid_notes()), ["caf\\udce9.md"])
+        json.dumps([self.index.invalid_notes(), self.index.schema_report()], ensure_ascii=False).encode("utf-8")
+
+
+class InterruptedPassTests(RealFrontmatterTestCase):
+    def test_a_failed_pass_keeps_untouched_notes_searchable(self) -> None:
+        for name in "abc":
+            self.write(f"{name}.md", note(name))
+        index = self.make_index()
+        index.reindex()
+        before = self.stored(index)
+        for name in "abc":
+            self.write(f"{name}.md", note(name, "Edited text."))
+        with self.fail_embedding_at(index, 1), self.assertRaisesRegex(RuntimeError, "embedding failed"):
+            index.reindex()
+        self.assertEqual(self.stored(index), before)
+
+    def test_the_same_request_repairs_a_note_that_went_back_to_its_old_text(self) -> None:
+        for targeted in (True, False):
+            for call in (1, 2, 3):
+                with self.subTest(targeted=targeted, call=call):
+                    self.write("a.md", note("a"))
+                    index = self.make_index()
+                    run = (lambda: index.reindex_paths({"a.md"})) if targeted else index.reindex
+                    index.reindex()
+                    before = self.stored(index)
+                    self.write("a.md", note("a", "Edited text, " * 30))
+                    with self.fail_embedding_at(index, call), self.assertRaises(RuntimeError):
+                        run()
+                    self.write("a.md", note("a"))
+                    run()
+                    self.assertEqual(self.stored(index), before)
+
+    def test_an_interrupted_first_pass_then_an_edit_leaves_no_old_text(self) -> None:
+        self.write("a.md", note("a", "obsolete words " * 40))
+        self.write("b.md", note("b"))
+        index = self.make_index()
+        with self.fail_embedding_at(index, 3), self.assertRaises(RuntimeError):
+            index.reindex()
+        self.assertTrue(index.collection.records)
+        self.write("a.md", note("a", "New text."))
+        index.close()
+        index = self.make_index()  # as after a restart
+        index.reindex()
+        self.assertFalse([text for text in self.stored(index).values() if "obsolete" in text])
+
+    def test_an_interrupted_first_pass_then_a_delete_leaves_no_old_text(self) -> None:
+        for targeted in (True, False):
+            with self.subTest(targeted=targeted):
+                self.write("a.md", note("a", "obsolete words " * 40))
+                self.write("b.md", note("b"))
+                index = self.make_index()
+                index.reindex_paths({"b.md"})
+                with self.fail_embedding_at(index, 3), self.assertRaises(RuntimeError):
+                    index.reindex()
+                (self.wiki / "a.md").unlink()
+                index.reindex_paths({"b.md"}) if targeted else index.reindex()
+                self.assertFalse([i for i in self.stored(index) if i.startswith("a.md")])
+
+    def test_vectors_left_by_an_older_version_are_replaced_with_the_note(self) -> None:
+        self.write("a.md", note("a"))
+        index = self.make_index()
+        index.collection.add(
+            ids=["a.md::packet::0", "a.md::chunk::99"],
+            documents=["obsolete", "obsolete"],
+            metadatas=[{"source_file": "a.md"}] * 2,
+        )
+        index.reindex()
+        self.assertNotIn("obsolete", self.stored(index).values())
+
+    def test_a_note_that_became_empty_loses_its_vectors(self) -> None:
+        self.write("a.md", note("a"))
+        index = self.make_index()
+        index.reindex()
+        self.write("a.md", "")
+        index.reindex()
+        self.assertEqual(self.stored(index), {})
+
+
+class ReadTimeTrustTests(RealFrontmatterTestCase):
+    def days_later(self, days: int):
+        real = date
+
+        class Later(real):
+            @classmethod
+            def today(cls):
+                return real.today() + timedelta(days=days)
+
+        return patch.object(self.indexer_module, "date", Later)
+
+    def packet(self, index, **kwargs) -> dict:
+        return next(r.context_packet for r in index.search("a", **kwargs) if r.record_type == "packet")
+
+    def test_freshness_follows_the_calendar_not_the_last_pass(self) -> None:
+        self.write("a.md", note("a"))
+        index = self.make_index()
+        index.reindex()
+        today = self.packet(index)
+        self.assertEqual((today["freshness_state"], today["verification_required"]), ("current", False))
+        with self.days_later(91):
+            later = self.packet(index)
+        self.assertEqual(later["freshness_state"], "stale")
+        self.assertIs(later["verification_required"], True)
+        self.assertIs(later["needs_verification"], True)
+        self.assertEqual(later["gaps"], ["last_verified exceeds staleness threshold"])
+
+    def test_a_stale_packet_ranks_lower_from_the_day_it_is_stale(self) -> None:
+        self.write("a.md", note("a"))
+        index = self.make_index()
+        index.reindex()
+        score = {r.record_type: r.score for r in index.search("zzz")}["packet"]
+        with self.days_later(91):
+            stale = {r.record_type: r.score for r in index.search("zzz")}["packet"]
+        self.assertAlmostEqual(score - stale, 0.03)
+
+    def test_age_of_a_pending_note_follows_the_calendar(self) -> None:
+        index = self.make_index()
+        index.capture(title="a", context="c", findings=["f"], path="a.md")
+        index.reindex()
+        self.assertIn("pending candidate; not verified", self.packet(index)["gaps"])
+        with self.days_later(8):
+            gaps = self.packet(index)["gaps"]
+        self.assertIn("pending for 8 days; verify and promote or delete it", gaps)
+        self.assertNotIn("pending candidate; not verified", gaps)
+
+    GLOSSARY = "---\nid: g\nkind: glossary\nstatus: active\nlast_verified: {}\n---\n# G\n\n## Terms\n- a: b\n\n## Aliases\n- c\n\n## Retrieval hints\n- g\n{}"
+
+    def test_a_kind_without_evidence_section_does_not_owe_evidence(self) -> None:
+        today = date.today().isoformat()
+        self.write("g.md", self.GLOSSARY.format(today, ""))
+        self.write("claims.md", self.GLOSSARY.format(today, "\n## Evidence\n- src/gone.py\n"))
+        self.write("rule.md", note("r").replace("- src/a.py", ""))
+        index = self.make_index()
+        index.reindex()
+        files = {entry["source_file"]: entry for entry in index.schema_report()["files"]}
+        self.assertEqual(files["g.md"]["evidence_state"], "not_required")
+        self.assertEqual((files["g.md"]["verification_required"], files["g.md"]["gaps"]), (False, []))
+        # Evidence that is named must exist, and kinds that need it still need it.
+        self.assertEqual(files["claims.md"]["evidence_state"], "missing")
+        self.assertTrue(files["claims.md"]["verification_required"])
+        self.assertEqual(files["rule.md"]["evidence_state"], "missing")
+        self.assertIn("evidence not provided", files["rule.md"]["gaps"])
+
+    def test_a_packet_stored_by_an_older_version_gets_the_same_trust(self) -> None:
+        self.write("a.md", self.GLOSSARY.format(date.today().isoformat(), ""))
+        index = self.make_index()
+        index.reindex()
+        document, meta = index.collection.records["a.md::packet::0"]
+        old = {
+            **json.loads(meta["context_packet"]),
+            "evidence_state": "missing",
+            "gaps": ["evidence not provided"],
+            "verification_required": True,
+            "needs_verification": True,
+        }
+        index.collection.records["a.md::packet::0"] = (document, {**meta, "context_packet": json.dumps(old)})
+        packet = self.packet(index)
+        self.assertEqual(
+            (packet["evidence_state"], packet["gaps"], packet["verification_required"]), ("not_required", [], False)
+        )
+
+
+class NotePathTests(RealFrontmatterTestCase):
+    def test_paths_no_system_can_share_are_not_created(self) -> None:
+        index = self.make_index()
+        index.write_doc("ok.md", "text")
+        for path in (
+            "CON.md", "nul.txt.md", "sub/aux/x.md", "com1.md", "Lpt9 .md", "a:b.md", "tab\there.md",
+            "new\nline.md", "del\x7f.md", "dir./x.md", "dir /x.md", "n" * 250 + ".md", "wiki://tree/x.md",
+        ):
+            with self.subTest(path=path):
+                with self.assertRaisesRegex(ValueError, "path"):
+                    index.write_doc(path, "text")
+                with self.assertRaisesRegex(ValueError, "path"):
+                    index.capture(title="t", context="c", findings=[], path=path)
+                with self.assertRaisesRegex(ValueError, "path"):
+                    index.rename_doc("ok.md", path)
+        self.assertEqual([p.name for p in self.wiki.rglob("*")], ["ok.md"])
+        for path in ("console.md", "v1.2 notes.md", "[id].md", "com10.md"):
+            self.assertEqual(index.write_doc(path, "text")["path"], path)
+
+    @unittest.skipIf(os.name == "nt", "Windows cannot hold such a file")
+    def test_an_existing_note_with_such_a_name_stays_usable(self) -> None:
+        self.write("note: b.md", "old text")
+        index = self.make_index()
+        self.assertEqual(index.read_doc("note: b.md")["content"], "old text")
+        self.assertEqual(index.edit_doc("note: b.md", "old", "new")["status"], "ok")
+        self.assertEqual(index.rename_doc("note: b.md", "ab.md")["status"], "ok")
+
+    def test_resource_uris_name_the_note(self) -> None:
+        index = self.make_index()
+        self.assertEqual(index.write_doc("wiki://notes/sub/a%20b.md", "text")["path"], "sub/a b.md")
+        self.assertEqual(index.read_doc("wiki://notes/sub/a%20b.md")["content"], "text")
+        self.assertEqual(index.read_doc("sub/a b.md")["content"], "text")
+        with self.assertRaises(ValueError):
+            index.read_doc("wiki://notes/%2e%2e/secret.md")
+        index.reindex()
+        self.assertEqual(index.tree(path_prefix="wiki://notes/sub")["total_notes"], 1)
+
+    def test_errors_do_not_show_container_paths(self) -> None:
+        (self.wiki / "d.md").mkdir()
+        self.write("a.md", "text")
+        index = self.make_index()
+        denied = PermissionError(13, "Permission denied", str(self.wiki / "a.md"))
+        calls = [
+            lambda: index.read_doc("gone.md"),
+            lambda: index.read_doc("d.md"),
+            lambda: index.write_doc("d.md", "text"),
+            lambda: index.write_doc("a.md/b.md", "text"),
+        ]
+        for number, call in enumerate(calls):
+            with self.subTest(number=number), self.assertRaises((OSError, ValueError)) as caught:
+                call()
+            self.assertNotIn(self.root.name, str(caught.exception))
+        with patch.object(self.indexer_module, "atomic_write_text", side_effect=denied):
+            for call in (
+                lambda: index.write_doc("a.md", "x"),
+                lambda: index.edit_doc("a.md", "text", "x"),
+            ):
+                with self.assertRaises(PermissionError) as caught:
+                    call()
+                self.assertEqual(str(caught.exception), "[Errno 13] Permission denied")
+        with self.assertRaisesRegex(FileNotFoundError, "note not found: gone.md"):
+            index.read_doc("gone.md")
+
+    def test_a_folder_is_not_a_note(self) -> None:
+        (self.wiki / "d.md").mkdir()
+        index = self.make_index()
+        for result in (
+            index.rename_doc("d.md", "e.md"),
+            index.delete_doc("d.md"),
+            index.edit_doc("d.md", "a", "b"),
+            index.verify_doc("d.md", "confirmed", "x"),
+        ):
+            self.assertEqual((result["status"], result["reason"]), ("conflict", "not_found"))
+        self.assertTrue((self.wiki / "d.md").is_dir())
+
+    def test_the_name_on_disk_counts_whatever_the_case(self) -> None:
+        self.write("rules/linked.md", "text")
+        if not (self.wiki / "RULES").exists():
+            self.skipTest("case-sensitive file system")
+        self.write("map.md", "[[rules/linked]]")
+        index = self.make_index()
+        # A Linux container on a Windows or macOS folder: resolve() keeps the typed case.
+        lexical = lambda path, strict=False: Path(os.path.abspath(path))  # noqa: E731
+        with patch.object(Path, "resolve", lexical):
+            self.assertEqual(index.read_doc("Rules/LINKED.md")["path"], "rules/linked.md")
+            result = index.delete_doc("rules/LINKED.md")
+            self.assertEqual((result["reason"], result["path"]), ("inbound_links_exist", "rules/linked.md"))
+            self.assertEqual(index.write_doc("RULES/new.md", "text")["path"], "rules/new.md")
+
+
+class OddLinkTests(RealFrontmatterTestCase):
+    def test_links_without_a_name_are_reported_as_broken(self) -> None:
+        self.write("a.md", note("a") + "\n[[.]] [[..]] [[./]] [[/]] [[#part]] [[|x]] [[a]] [[C:]]\n")
+        self.write("b.md", note("b"))
+        index = self.make_index()
+        index.reindex()
+        entry = next(file for file in index.schema_report()["files"] if file["source_file"] == "a.md")
+        self.assertIn(".", entry["broken_links"])
+        self.assertNotIn("a", entry["broken_links"])
+        self.assertEqual(index.delete_doc("b.md")["status"], "ok")
+
+
+class InboundReferenceTests(RealFrontmatterTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.write("rules/up.md", "# Up\n")
+
+    def outcomes(self, index):
+        yield index.delete_doc("rules/up.md")
+        yield index.rename_doc("rules/up.md", "rules/new.md")
+
+    def test_relations_block_delete_and_rename(self) -> None:
+        self.write("dep.md", "---\nid: d\nrelations:\n  - depends_on: rules/up.md\n---\n# D\n")
+        self.write("short.md", "---\nrelations:\n  - affects: rules/up\n---\n# S\n")
+        self.write("link.md", "[[rules/up]]")
+        self.write("other.md", "---\nrelations:\n  - depends_on: dep.md\napplies_to: [rules/up.md]\n---\n# O\n")
+        index = self.make_index()
+        for result in self.outcomes(index):
+            self.assertEqual((result["status"], result["reason"]), ("conflict", "inbound_links_exist"))
+            self.assertEqual(result["inbound_links"], ["dep.md", "link.md", "short.md"])
+            self.assertEqual(
+                result["inbound_relations"],
+                [{"source": "dep.md", "type": "depends_on"}, {"source": "short.md", "type": "affects"}],
+            )
+        self.assertTrue((self.wiki / "rules/up.md").exists())
+
+    def test_a_note_does_not_block_itself(self) -> None:
+        self.write("rules/up.md", "---\nrelations:\n  - depends_on: rules/up.md\n---\n[[rules/up]]\n")
+        self.assertEqual(self.make_index().delete_doc("rules/up.md")["status"], "ok")
+
+    def test_markdown_links_are_named_but_do_not_block(self) -> None:
+        self.write("notes/see.md", "[up](../rules/up.md#part)")
+        self.write("notes/plain.md", "rules/up.md")
+        result = self.make_index().rename_doc("rules/up.md", "rules/new.md")
+        self.assertEqual((result["status"], result["markdown_links"]), ("ok", ["notes/see.md"]))
+
+    def test_a_note_that_cannot_be_read_does_not_block_the_others(self) -> None:
+        self.write("bytes.md", "Caf\u00e9 [[rules/up]]".encode("latin-1"))
+        self.write("yaml.md", "---\nrelations: a: b\n---\n# Y\n")
+        index = self.make_index()
+        refused = index.delete_doc("rules/up.md")
+        self.assertEqual((refused["inbound_links"], refused["unchecked_notes"]), (["bytes.md"], ["yaml.md"]))
+        (self.wiki / "bytes.md").unlink()
+        self.assertEqual(
+            index.rename_doc("rules/up.md", "rules/new.md"),
+            {
+                "status": "ok",
+                "source_path": "rules/up.md",
+                "destination_path": "rules/new.md",
+                "unchecked_notes": ["yaml.md"],
+            },
+        )
+        self.assertEqual(index.delete_doc("rules/new.md")["unchecked_notes"], ["yaml.md"])
+
+
+class VerifyConflictTests(RealFrontmatterTestCase):
+    def assert_refused(self, reason: str) -> None:
+        before = (self.wiki / "a.md").read_bytes()
+        self.assertEqual(
+            self.make_index().verify_doc("a.md", "confirmed", "x"),
+            {"status": "conflict", "reason": reason, "path": "a.md"},
+        )
+        self.assertEqual((self.wiki / "a.md").read_bytes(), before)
+
+    def test_frontmatter_that_cannot_be_updated_is_a_conflict(self) -> None:
+        for content in ("---\ntitle: a: b\n---\n# A\n", "---\n404: x\n---\n# A\n", "---\nd: 2026-13-45\n---\n"):
+            with self.subTest(content=content):
+                self.write("a.md", content)
+                self.assert_refused("invalid_frontmatter")
+        self.write("a.md", note("a"))
+        with patch.object(self.indexer_module, "render_frontmatter_update", side_effect=ValueError("invalid_frontmatter")):
+            self.assert_refused("invalid_frontmatter")
+        with patch.object(self.indexer_module, "render_frontmatter_update", side_effect=ValueError("other")):
+            with self.assertRaisesRegex(ValueError, "other"):
+                self.make_index().verify_doc("a.md", "confirmed", "x")
+
+    def test_unreadable_head_is_a_conflict(self) -> None:
+        self.write("a.md", note("a"))
+        (self.root / ".git").write_text("gitdir: /missing/worktrees/tree\n", encoding="utf-8")
+        self.assert_refused("git_head_unreadable")
+
+    def test_a_repository_without_commits_is_a_conflict(self) -> None:
+        self.write("a.md", note("a"))
+        subprocess.run(["git", "init", "-q", str(self.root)], check=True, capture_output=True)
+        self.assert_refused("git_head_unreadable")
+
+
+class CaptureTests(RealFrontmatterTestCase):
+    def test_every_scalar_survives_yaml(self) -> None:
+        values = [
+            "**/*.ts", "@scope/pkg", "[id].tsx", "%x", "!neg", "`tick`", "a: b", "#tag", "yes", "null", "123",
+            "2026-01-01", "- dash", "it's", 'say "hi"', "a, b", "{x}", "caf\u00e9 \U0001f600", "&a", "*a", "~", "trailing:",
+            "src/plain.py",
+        ]
+        index = self.make_index()
+        result = index.capture(title="null", context="c", findings=["f"], applies_to=[*values, " two\nlines ", ""])
+        metadata = real_frontmatter.loads(index.read_doc(result["path"])["content"]).metadata
+        self.assertEqual(metadata["applies_to"], [*values, "two lines"])
+        self.assertEqual((metadata["id"], metadata["status"]), ("null", "pending"))
+        self.assertIn("\n  - src/plain.py\n", index.read_doc(result["path"])["content"])
+        index.reindex()
+        self.assertEqual(index.invalid_notes(), {})
+
+    def test_any_title_gives_a_usable_name(self) -> None:
+        index = self.make_index()
+        self.assertEqual(index.capture(title="Проверка кэша", context="", findings=[])["path"], "investigations/проверка-кэша.md")
+        for title in ("word " * 80, "слово " * 80):
+            for _ in range(2):
+                result = index.capture(title=title, context="", findings=[])
+                self.assertEqual(result["status"], "ok")
+                self.assertLessEqual(len(result["path"].encode("utf-8")), 150)
+        self.assertEqual(index.capture(title="!!!", context="", findings=[])["path"], "investigations/capture.md")
+        for title, name in (("CON", "con-note"), ("com1", "com1-note"), ("LPT\u00b2", "lpt\u00b2-note"), ("Console", "console")):
+            self.assertEqual(index.capture(title=title, context="", findings=[])["path"], f"investigations/{name}.md")
+
+
+class TreeDepthTests(RealFrontmatterTestCase):
+    def test_deeper_folders_become_counts(self) -> None:
+        for path in ("top.md", "a/one.md", "a/b/two.md", "a/b/c/three.md", "d/four.md"):
+            self.write(path, note("n"))
+        index = self.make_index()
+        index.reindex()
+
+        def shape(node):
+            if node["type"] == "note":
+                return node["path"]
+            if "note_count" in node:
+                self.assertEqual(node["children"], [])
+                return node["name"], node["note_count"]
+            return node["name"], [shape(child) for child in node["children"]]
+
+        def tree(**kwargs):
+            result = index.tree(**kwargs)
+            return result["total_notes"], shape(result["tree"])[1]
+
+        self.assertEqual(tree(max_depth=0), (5, [("a", 3), ("d", 1), "top.md"]))
+        self.assertEqual(
+            tree(max_depth=1), (5, [("a", [("b", 2), "a/one.md"]), ("d", ["d/four.md"]), "top.md"])
+        )
+        self.assertEqual(tree(path_prefix="a", max_depth=0), (3, [("b", 2), "a/one.md"]))
+        self.assertEqual(tree(max_depth=9), tree())
 
 
 if __name__ == "__main__":

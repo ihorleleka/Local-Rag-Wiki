@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import shutil
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -13,6 +14,7 @@ LOGGER = logging.getLogger(__name__)
 _PROBE_ARGUMENT = "--probe-vector-store"
 _PROBE_TIMEOUT_SECONDS = 30
 _INDEX_DATABASE_FILES = ("index.db", "index.db-wal", "index.db-shm")
+_QUARANTINED_NAMES = ("chroma", "manifest.json", *_INDEX_DATABASE_FILES)
 _VECTOR_DIMENSIONS = 384  # all-MiniLM-L6-v2, the sole supported embedding model
 
 
@@ -42,24 +44,29 @@ def probe_vector_store(settings) -> None:
         )
 
 
-def _quarantine(path: Path, suffix: str) -> Path | None:
-    if not path.exists():
-        return None
-    target = path.with_name(f"{path.name}.corrupt-{suffix}")
-    path.replace(target)
-    return target
+def quarantine_files(root: Path, names: tuple[str, ...] = _QUARANTINED_NAMES) -> list[Path]:
+    """Set derived index files aside and drop the copies of earlier quarantines."""
+    suffix = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    moved: list[Path] = []
+    for name in names:
+        path = root / name
+        if path.exists():
+            moved.append(path.replace(path.with_name(f"{name}.corrupt-{suffix}")))
+    if moved:
+        for name in _QUARANTINED_NAMES:
+            for old in root.glob(f"{name}.corrupt-*"):
+                if old in moved:
+                    continue
+                if old.is_dir():
+                    shutil.rmtree(old, ignore_errors=True)
+                else:
+                    old.unlink(missing_ok=True)
+    return moved
 
 
 def quarantine_vector_store(settings) -> list[Path]:
     """Preserve corrupted derived data, then let normal startup rebuild it."""
-    root = Path(settings.kb_root)
-    suffix = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    quarantined = [
-        _quarantine(root / "chroma", suffix),
-        _quarantine(root / "manifest.json", suffix),
-        *(_quarantine(root / name, suffix) for name in _INDEX_DATABASE_FILES),
-    ]
-    return [path for path in quarantined if path is not None]
+    return quarantine_files(Path(settings.kb_root))
 
 
 def ensure_vector_store_is_safe(settings) -> None:
@@ -68,6 +75,8 @@ def ensure_vector_store_is_safe(settings) -> None:
     A native HNSW crash cannot be caught by Python in the serving process. The
     probe is deliberately a separate Python process; any nonzero exit leaves the
     parent alive to quarantine only derived index data and start a full rebuild.
+    A probe that is slow or cannot start says nothing about the index, which is
+    then opened as it is: a slow disk must not cost a healthy index.
     """
     chroma_root = Path(settings.kb_root) / "chroma"
     if not chroma_root.exists():
@@ -85,14 +94,14 @@ def ensure_vector_store_is_safe(settings) -> None:
             check=False,
         )
     except (OSError, subprocess.TimeoutExpired) as error:
-        LOGGER.warning("Chroma startup probe failed; quarantining derived index: %s", error)
-    else:
-        if result.returncode == 0:
-            return
-        LOGGER.warning(
-            "Chroma startup probe exited with %s; quarantining derived index: %s",
-            result.returncode,
-            (result.stderr or "").strip()[-1000:],
-        )
+        LOGGER.warning("Chroma startup probe did not finish; keeping the index: %s", error)
+        return
+    if result.returncode == 0:
+        return
+    LOGGER.warning(
+        "Chroma startup probe exited with %s; quarantining derived index: %s",
+        result.returncode,
+        (result.stderr or "").strip()[-1000:],
+    )
     quarantined = quarantine_vector_store(settings)
     LOGGER.warning("Quarantined corrupt Chroma data: %s", ", ".join(map(str, quarantined)))

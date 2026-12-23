@@ -8,6 +8,8 @@ import re
 from dataclasses import dataclass
 from datetime import timedelta
 
+import yaml  # the parser python-frontmatter uses
+
 from .graph import entity_values
 
 VERIFICATION_RESULTS = ("confirmed", "uncertain")
@@ -80,68 +82,147 @@ def parse_verification(
 # python-frontmatter's YAMLHandler.FM_BOUNDARY is ^-{3,}\s*$ (per line): three or more
 # dashes plus optional trailing whitespace. Match it so every note the indexer reads as
 # frontmatter can be verified, and keep the original fence lines untouched.
-_FENCE = re.compile(r"-{3,}\s*")
+_FENCE = re.compile(r"^-{3,}[^\S\n]*$", re.MULTILINE)
+# YAML also ends lines at NEL, LS and PS.
+_YAML_LINE = re.compile(r"[^\n\r\x85\u2028\u2029]*(?:\r\n|[\n\r\x85\u2028\u2029])|[^\n\r\x85\u2028\u2029]+")
+
+
+def _quoted(value: object) -> str:
+    """Double-quoted YAML in printable ASCII.
+
+    JSON escapes only work up to U+FFFF: YAML has no surrogate pairs. Escaping
+    U+2028/U+2029/U+0085 keeps them from splitting the line.
+    """
+    return re.sub(
+        r"[^\x20-\x7e]",
+        lambda match: f"\\U{ord(match[0]):08X}" if ord(match[0]) > 0xFFFF else f"\\u{ord(match[0]):04x}",
+        json.dumps(str(value), ensure_ascii=False),
+    )
+
+
+def _top_level(front: str) -> tuple[yaml.Event | None, list[tuple[yaml.Event, yaml.Event, int]]]:
+    """The root node's event and its (key, value, end of value) entries, with positions."""
+    depth = 0
+    root: yaml.Event | None = None
+    nodes: list[yaml.Event] = []
+    ends: list[int] = []
+    for event in yaml.parse(front, Loader=yaml.SafeLoader):
+        if isinstance(event, yaml.CollectionEndEvent):
+            depth -= 1
+            if depth == 1:
+                ends[-1] = event.end_mark.index
+        elif isinstance(event, yaml.NodeEvent):
+            if depth == 0:
+                root = event
+            elif depth == 1:
+                nodes.append(event)
+                ends.append(event.end_mark.index)
+            if isinstance(event, yaml.CollectionStartEvent):
+                depth += 1
+    return root, list(zip(nodes[::2], nodes[1::2], ends[1::2]))
+
+
+def _without_entry(entry: str, column: int) -> str:
+    """What stays when a block entry goes: comments no deeper than its key, and what follows it."""
+    lines = _YAML_LINE.findall(entry)
+
+    def is_outer_comment(line: str) -> bool:
+        return line.lstrip(" ").startswith("#") and len(line) - len(line.lstrip(" ")) <= column
+
+    last = max(n for n, line in enumerate(lines) if line.strip() and not is_outer_comment(line))
+    return "".join(line for n, line in enumerate(lines) if n > last or is_outer_comment(line))
+
+
+def _update_front(front: str, verification: dict, last_verified: str | None, nl: str) -> str:
+    root, entries = _top_level(front)
+    if root is not None and not isinstance(root, yaml.MappingStartEvent):
+        raise ValueError("frontmatter is not a mapping")
+    fields = [(key, _quoted(verification[key])) for key in _BLOCK_KEYS if verification.get(key) is not None]
+    flow = root is not None and root.flow_style
+    flow_block = "{" + ", ".join(f"{key}: {value}" for key, value in fields) + "}"
+    column = root.start_mark.column if root is not None else 0
+
+    edits: list[tuple[int, int, str]] = []
+    has_block = has_date = False
+    starts = [key.start_mark.index - key.start_mark.column for key, _, _ in entries] + [len(front)]
+    for n, (key, value, end) in enumerate(entries):
+        name = key.value if isinstance(key, yaml.ScalarEvent) else None
+        if name == "verification":
+            replacement = flow_block if flow else None
+        elif name == "last_verified" and last_verified is not None:
+            is_block = (
+                not value.flow_style  # None for an unindented sequence
+                if isinstance(value, yaml.CollectionStartEvent)
+                else getattr(value, "style", None) in ("|", ">")
+            )
+            replacement = None if is_block else last_verified
+        else:
+            continue
+        if replacement is None:
+            edits.append((starts[n], starts[n + 1], _without_entry(front[starts[n] : starts[n + 1]], column)))
+            continue
+        # Only the value changes, so an inline comment after it survives.
+        start = value.start_mark.index
+        edits.append((start, end, replacement if start < end else f" {replacement}"))
+        has_block |= name == "verification"
+        has_date |= name == "last_verified"
+    updated = front
+    for start, end, text in reversed(edits):
+        updated = updated[:start] + text + updated[end:]
+
+    add_date = last_verified is not None and not has_date
+    if flow:
+        added = f"last_verified: {last_verified}, " if add_date else ""
+        added += "" if has_block else f"verification: {flow_block}, "
+        opening = root.end_mark.index
+        return updated[:opening] + added + updated[opening:]
+    lines = [f"last_verified: {last_verified}"] if add_date else []
+    lines += ["verification:", *(f"  {key}: {value}" for key, value in fields)]
+    return updated + "".join(" " * column + line + nl for line in lines)
+
+
+def _read_back(front: str) -> tuple[object, object, str]:
+    """The verification block, last_verified and everything else, as the indexer parses them."""
+    metadata = yaml.load(front, Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader))
+    if metadata is None:
+        metadata = {}
+    if not isinstance(metadata, dict) or not all(isinstance(key, str) for key in metadata):
+        raise ValueError("frontmatter is not a mapping with text keys")
+    others = [(key, value) for key, value in metadata.items() if key not in ("verification", "last_verified")]
+    # repr: NaN equals itself, 1 differs from True, and key order counts.
+    return metadata.get("verification"), metadata.get("last_verified"), repr(others)
 
 
 def render_frontmatter_update(
     content: str, verification: dict, last_verified: str | None
 ) -> str:
-    """Replace the verification block (and optionally last_verified) line-wise.
+    """Replace the verification block (and optionally last_verified) in place.
 
     Everything else, including comments, key order, newline style and the
-    body, is preserved byte for byte.
+    body, is preserved byte for byte. The result is read back before it is
+    returned: ``ValueError("invalid_frontmatter")`` means the note cannot be
+    updated safely and must not be written.
     """
     bom = "\ufeff" if content.startswith("\ufeff") else ""
     text = content[len(bom):]
-    nl = "\r\n" if "\r\n" in text.split("\n", 1)[0] + "\n" else "\n"
-    lines = text.split(nl)
-    if not lines or not _FENCE.fullmatch(lines[0]):
+    opening = _FENCE.match(text)
+    closing = _FENCE.search(text, opening.end()) if opening else None
+    if closing is None:
         raise ValueError("no_frontmatter")
-    end = next((n for n in range(1, len(lines)) if _FENCE.fullmatch(lines[n])), None)
-    if end is None:
-        raise ValueError("no_frontmatter")
-
-    front = lines[1:end]
-    kept: list[str] = []
-    i = 0
-    while i < len(front):
-        line = front[i]
-        if line.startswith("verification:"):
-            i += 1
-            while i < len(front):
-                nxt = front[i]
-                if nxt[:1] in (" ", "\t"):
-                    i += 1
-                    continue
-                if not nxt.strip():
-                    j = i
-                    while j < len(front) and not front[j].strip():
-                        j += 1
-                    if j < len(front) and front[j][:1] in (" ", "\t"):
-                        i = j
-                        continue
-                break
-            continue
-        kept.append(line)
-        i += 1
-
-    if last_verified is not None:
-        for idx, line in enumerate(kept):
-            if line.startswith("last_verified:"):
-                kept[idx] = f"last_verified: {last_verified}"
-                break
-        else:
-            kept.append(f"last_verified: {last_verified}")
-
-    kept.append("verification:")
-    for key in _BLOCK_KEYS:
-        value = verification.get(key)
-        if value is None:
-            continue
-        # ASCII escapes keep U+2028/U+2029/U+0085 from splitting the YAML line.
-        kept.append(f"  {key}: {json.dumps(str(value), ensure_ascii=True)}")
-
-    return bom + nl.join([lines[0], *kept, *lines[end:]])
+    front = text[opening.end() + 1 : closing.start()]
+    nl = "\r\n" if opening[0].endswith("\r") else "\n"
+    try:
+        updated = _update_front(front, verification, last_verified, nl)
+        # python-frontmatter parses from the end of the fence, line break included.
+        _, old_date, old_others = _read_back("\n" + front)
+        block, date, others = _read_back("\n" + updated)
+    except Exception as error:  # YAML errors, and ValueError from values such as 2026-13-45
+        raise ValueError("invalid_frontmatter") from error
+    expected = {key: str(verification[key]) for key in _BLOCK_KEYS if verification.get(key) is not None}
+    date_ok = repr(date) == repr(old_date) if last_verified is None else str(date) == last_verified
+    if block != expected or not date_ok or others != old_others:
+        raise ValueError("invalid_frontmatter")
+    return bom + text[: opening.end() + 1] + updated + text[closing.start() :]
 
 
 _PROPAGATING_RELATIONS = frozenset({"depends_on", "implements"})

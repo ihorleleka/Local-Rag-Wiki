@@ -1,0 +1,4 @@
+{
+  "private": true,
+  "description": "npx starts here, so that npm takes no settings or packages from a repository or a home directory."
+}

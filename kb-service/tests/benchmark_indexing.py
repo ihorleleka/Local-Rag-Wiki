@@ -11,7 +11,6 @@ import hashlib
 import json
 import platform
 import sys
-import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -23,6 +22,8 @@ ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
+
+from support_tmp import TemporaryDirectory  # noqa: E402
 
 
 class DeterministicProvider:
@@ -82,7 +83,7 @@ def elapsed(operation) -> tuple[float, dict]:
 def measure(scale: int) -> dict:
     from kb_service.indexer import KnowledgeIndex
 
-    with tempfile.TemporaryDirectory(prefix=f"kb-benchmark-{scale}-") as temp:
+    with TemporaryDirectory(prefix=f"kb-benchmark-{scale}-") as temp:
         root = Path(temp)
         wiki = root / "wiki"
         wiki.mkdir()

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import re
 import sys
 import unittest
 from contextlib import contextmanager
@@ -59,7 +60,7 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(settings.embedding_batch_size, 64)
         self.assertEqual(settings.note_max_lines, 200)
         self.assertEqual(settings.evidence_max_anchors, 12)
-        self.assertEqual(settings.startup_reindex_timeout_seconds, 3)
+        self.assertEqual(settings.embedding_model, "all-MiniLM-L6-v2")
         self.assertTrue(settings.hybrid_search)
         self.assertEqual(settings.lexical_candidates, 50)
         self.assertEqual(settings.rrf_k, 60)
@@ -98,6 +99,32 @@ class SettingsTests(unittest.TestCase):
             settings = Settings.load()
 
         self.assertEqual(settings.resource_page_size, 50)
+
+    def load(self, **env: str) -> Settings:
+        with TemporaryDirectory() as tmpdir, temporary_env(KB_WIKI_ROOT=str(Path(tmpdir) / "wiki"), **env):
+            return Settings.load()
+
+    def test_bad_numbers_name_their_variable(self) -> None:
+        for name, value in {
+            "KB_PORT": "http",
+            "KB_TOP_K": "",
+            "KB_STALENESS_DAYS": "9.5",
+            "KB_MIN_RELEVANCE": "nan",
+            "KB_DENSE_WEIGHT": "inf",
+            "KB_RRF_K": "sixty",
+        }.items():
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, f"{name} must be .*{re.escape(repr(value))}"):
+                self.load(**{name: value})
+
+    def test_top_k_is_at_least_one(self) -> None:
+        self.assertEqual(self.load(KB_TOP_K="0").top_k, 1)
+
+    def test_unsupported_embedding_model_is_reported_and_not_claimed(self) -> None:
+        with self.assertLogs("kb_service.settings", "WARNING") as logs:
+            settings = self.load(KB_EMBEDDING_MODEL="other-model")
+        # /health shows this value, so it must name the model really in use.
+        self.assertEqual(settings.embedding_model, "all-MiniLM-L6-v2")
+        self.assertIn("other-model", logs.output[0])
 
 
 if __name__ == "__main__":

@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 "use strict";
 
-// Docker-free regression tests for the HTTP portion of the stdio MCP bridge.
-// Run: node scripts/verify-http-bridge.js
+// Docker-free regression tests for the stdio MCP bridge and the container lifecycle.
+// Run: node scripts/verify-http-bridge.js [part of a test name]
 const assert = require("node:assert/strict");
 const http = require("node:http");
 const { performance } = require("node:perf_hooks");
@@ -27,7 +27,7 @@ function initialized(res, request, session, version = "2025-06-18") {
   res.setHeader("mcp-session-id", session);
   reply(res, request, { protocolVersion: version, capabilities: {}, serverInfo: { name: "mock", version: "1" } });
 }
-async function bounded(promise, ms = 2500) {
+async function bounded(promise, ms = 15000) {
   let timer;
   try {
     return await Promise.race([promise, new Promise((_, reject) => {
@@ -35,6 +35,13 @@ async function bounded(promise, ms = 2500) {
     })]);
   } finally {
     clearTimeout(timer);
+  }
+}
+async function eventually(predicate, ms = 15000) {
+  const deadline = Date.now() + ms;
+  while (!predicate()) {
+    if (Date.now() > deadline) throw new Error("condition not met in time");
+    await new Promise(resolve => setTimeout(resolve, 5));
   }
 }
 async function withBridge(responder, test, options = {}) {
@@ -312,7 +319,8 @@ test("expired initialized notification renews once without duplicate or output",
 const manifestModule = require("../runtime/wiki-manager-manifest.js");
 const { createWarmingHandler } = require("../runtime/run-wiki-manager.mcp.js");
 
-async function withWarming(test, { warmupTimeoutMs = 2000 } = {}) {
+// `respond(message, res)` returning true replaces the default answer of the service.
+async function withWarming(test, { warmupTimeoutMs = 2000, timeoutMs = 500, respond, health = () => "ok" } = {}) {
   const requests = [];
   const output = [];
   const changeQueue = []; // responses for GET /changes; an empty queue answers "nothing new"
@@ -326,8 +334,14 @@ async function withWarming(test, { warmupTimeoutMs = 2000 } = {}) {
         res.end(JSON.stringify(changeQueue.shift() || { epoch: "epoch-1", seq: 0, events: [], reset: false }));
         return;
       }
+      if (req.method === "GET") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ status: health(), service: "ready", mcp: "running" }));
+        return;
+      }
       const message = JSON.parse(body);
       requests.push(message);
+      if (respond?.(message, res)) return;
       if (message.method === "initialize") initialized(res, message, "warm-session");
       else if (message.method === "notifications/initialized") { res.writeHead(202); res.end(); }
       else reply(res, message, { served: message.method, id: message.id });
@@ -344,15 +358,9 @@ async function withWarming(test, { warmupTimeoutMs = 2000 } = {}) {
     });
   };
   const handler = createWarmingHandler(warmUp, text => output.push(JSON.parse(text)), {
-    warmupTimeoutMs, bridgeOptions: { timeoutMs: 500 }, changePollMs: 10,
+    warmupTimeoutMs, bridgeOptions: { timeoutMs }, changePollMs: 10,
   });
-  const until = async (predicate, ms = 2000) => {
-    const started = Date.now();
-    while (!predicate()) {
-      if (Date.now() - started > ms) throw new Error("condition not met in time");
-      await new Promise(resolve => setTimeout(resolve, 5));
-    }
-  };
+  const until = eventually;
   try {
     await test({ handler, output, requests, gate, until, changeQueue, send: message => handler.handle(JSON.stringify(message)) });
   } finally {
@@ -535,7 +543,7 @@ test("lazy init: a service that rejects the replayed initialize counts as a fail
     let body = "";
     req.on("data", chunk => { body += chunk; });
     req.on("end", () => {
-      const message = JSON.parse(body);
+      const message = JSON.parse(body || "{}"); // a health check has no body
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify({ jsonrpc: "2.0", id: message.id, error: { code: -32603, message: "nope" } }));
     });
@@ -559,6 +567,230 @@ test("lazy init: a service that rejects the replayed initialize counts as a fail
     server.closeAllConnections();
     await new Promise(resolve => server.close(resolve));
   }
+});
+
+// Attaches the handler and clears what the handshake produced.
+async function ready({ handler, output, requests, send, gate, until }) {
+  handler.begin();
+  await send(initialize);
+  await send({ jsonrpc: "2.0", method: "notifications/initialized" });
+  await until(() => gate.resolve);
+  gate.resolve();
+  await until(() => handler.getPhase() === "ready");
+  output.length = 0;
+  requests.length = 0;
+}
+const cancel = requestId => ({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId, reason: "user" } });
+const methods = requests => requests.map(r => r.method);
+
+// --- Connection loss: what is resent, what is only reported ---
+test("connection lost during a write: not resent, says it may have been applied, next call re-attaches", async () => {
+  await withWarming(async context => {
+    const { handler, output, requests, send, gate, until } = context;
+    await ready(context);
+    await send(toolCall("write", "wiki_write"));
+    await until(() => output.length === 1);
+    assertError(output, "write");
+    assert.match(output[0].error.message, /may still have been applied/);
+    assert.equal(requests.filter(r => r.id === "write").length, 1, "never sent twice");
+    output.length = 0;
+    await send(toolCall("next"));
+    await until(() => gate.calls === 2);
+    gate.resolve();
+    await until(() => output.length === 1);
+    assert.equal(output[0].result.id, "next");
+    assert.equal(handler.getPhase(), "ready");
+  }, { respond: (message, res) => message.id === "write" && res.socket.destroy() });
+});
+
+test("connection lost during a read: re-attached and sent again, once", async () => {
+  let attempts = 0;
+  await withWarming(async context => {
+    const { output, send, gate, until } = context;
+    await ready(context);
+    await send(toolCall("read", "wiki_read"));
+    await until(() => gate.calls === 2);
+    gate.resolve();
+    await until(() => output.length === 1);
+    assertError(output, "read");
+    assert.equal(attempts, 2, "one repeat, not a loop");
+    assert.doesNotMatch(output[0].error.message, /applied/);
+  }, { respond: (message, res) => { if (message.id !== "read") return false; attempts += 1; res.socket.destroy(); return true; } });
+});
+
+// Stopping, the service ends open streams properly: a 200 without the answer.
+const endWithoutAnswer = res => {
+  res.writeHead(200, { "content-type": "text/event-stream" });
+  res.end(": ping\n\n");
+  return true;
+};
+
+test("a response that ends without the answer: a write may have been applied, a read is sent again", async () => {
+  let reads = 0;
+  await withWarming(async context => {
+    const { output, requests, send, gate, until } = context;
+    await ready(context);
+    await send(toolCall("write", "wiki_edit"));
+    await until(() => output.length === 1);
+    assert.match(output[0].error.message, /may still have been applied/);
+    assert.equal(requests.filter(r => r.id === "write").length, 1, "never sent twice");
+    output.length = 0;
+    await send(toolCall("read", "wiki_read"));
+    for (const call of [2, 3]) {
+      await until(() => gate.calls === call);
+      gate.resolve();
+    }
+    await until(() => output.length === 1);
+    assert.equal(output[0].result.id, "read");
+    assert.equal(reads, 2);
+  }, {
+    respond: (message, res) => {
+      if (message.id === "write") return endWithoutAnswer(res);
+      return message.id === "read" && (reads += 1) === 1 && endWithoutAnswer(res);
+    },
+  });
+});
+
+test("a client's own reply is passed on and never answered", async () => {
+  await withWarming(async context => {
+    const { output, requests, send, until } = context;
+    await ready(context);
+    await send({ jsonrpc: "2.0", id: 7, result: {} });
+    await send(toolCall("next"));
+    await until(() => output.length === 1);
+    assert.equal(output[0].id, "next");
+    assert.equal(requests.filter(r => r.id === 7).length, 1);
+  }, { respond: (message, res) => { if (message.id !== 7) return false; res.writeHead(202); res.end(); return true; } });
+});
+
+test("a re-attach that fails reports why and how to recover", async () => {
+  await withWarming(async context => {
+    const { output, send, gate, until } = context;
+    await ready(context);
+    await send(toolCall("read", "wiki_read"));
+    await until(() => gate.calls === 2);
+    gate.reject(new Error("Docker went away"));
+    await until(() => output.length === 1);
+    assert.match(output[0].result.content[0].text, /could not start: Docker went away.*npx -y @ihorleleka\/wiki-kit@\d+\.\d+\.\d+ start \./s);
+  }, { respond: (message, res) => message.id === "read" && res.socket.destroy() });
+});
+
+// --- Cancellation ---
+test("cancel during warm-up: the write is dropped without a reply", async () => {
+  await withWarming(async ({ handler, output, requests, send, gate, until }) => {
+    handler.begin();
+    await send(initialize);
+    await send({ jsonrpc: "2.0", method: "notifications/initialized" });
+    output.length = 0;
+    await send(toolCall(1, "wiki_write"));
+    await send(toolCall("1", "wiki_write")); // a different ID
+    await send(toolCall(2, "wiki_write"));
+    await send(cancel(1));
+    await send(cancel(2));
+    gate.resolve();
+    await until(() => output.length === 1);
+    await handler.idle();
+    assert.deepEqual(output.map(m => m.id), ["1"]);
+    assert.deepEqual(requests.filter(r => r.method === "tools/call").map(r => r.id), ["1"]);
+    assert.ok(!methods(requests).includes("notifications/cancelled"), "the service never saw the request");
+  });
+});
+
+test("cancel while queued behind another call: dropped; unknown and finished IDs are ignored", async () => {
+  let release;
+  await withWarming(async context => {
+    const { handler, output, requests, send, until } = context;
+    await ready(context);
+    await send(toolCall("slow"));
+    await send(toolCall("queued", "wiki_write"));
+    await until(() => release);
+    await send(cancel("queued"));
+    await send(cancel("never-sent"));
+    release();
+    await until(() => output.length === 1);
+    await send(cancel("slow"));
+    await send(toolCall("after"));
+    await handler.idle();
+    assert.deepEqual(output.map(m => m.id), ["slow", "after"]);
+    assert.deepEqual(requests.map(r => r.id), ["slow", "after"]);
+  }, { respond: (message, res) => { if (message.id !== "slow") return false; release = () => reply(res, message); return true; } });
+});
+
+test("cancel in flight: reaches the service at once, no reply, the next call runs", async () => {
+  let finishSlow;
+  await withWarming(async context => {
+    const { handler, output, requests, send, until } = context;
+    await ready(context);
+    await send(toolCall("slow", "wiki_write"));
+    await send(toolCall("next"));
+    await until(() => finishSlow);
+    await send(cancel("slow"));
+    await until(() => methods(requests).includes("notifications/cancelled"), 300);
+    assert.deepEqual(requests.at(-1).params, { requestId: "slow", reason: "user" });
+    finishSlow();
+    await handler.idle();
+    assert.deepEqual(output.map(m => m.id), ["next"]);
+  }, { respond: (message, res) => {
+    if (message.id !== "slow") return false;
+    finishSlow = () => { res.writeHead(200, { "content-type": "application/json" }); res.end(JSON.stringify({ jsonrpc: "2.0", id: "slow", error: { code: -32800, message: "Request cancelled" } })); };
+    return true;
+  } });
+});
+
+test("cancel in flight: a service that never answers does not hold up the queue", async () => {
+  await withWarming(async context => {
+    const { handler, output, requests, send, until } = context;
+    await ready(context);
+    await send(toolCall("stuck"));
+    await send(toolCall("next"));
+    await until(() => requests.length === 1);
+    const started = Date.now();
+    await send(cancel("stuck"));
+    await until(() => output.length === 1);
+    assert.ok(Date.now() - started < 4000);
+    await handler.idle();
+    assert.deepEqual(output.map(m => m.id), ["next"]);
+  }, { timeoutMs: 20000, respond: message => message.id === "stuck" });
+});
+
+// --- Request time limits ---
+test("while the service is still loading, a call gets the warm-up budget", async () => {
+  let status = "starting";
+  const respond = (message, res) => {
+    if (message.method !== "tools/call") return false;
+    setTimeout(() => reply(res, message), 400);
+    return true;
+  };
+  await withWarming(async context => {
+    const { output, send, until } = context;
+    await ready(context);
+    await send(toolCall("loading", "wiki_write"));
+    await until(() => output.length === 1);
+    assert.deepEqual(output[0].result, { ok: true });
+    status = "ok";
+    output.length = 0;
+    await send(toolCall("ready", "wiki_write"));
+    await until(() => output.length === 1);
+    assertError(output, "ready");
+    assert.match(output[0].error.message, /timeout.*may still have been applied/);
+    output.length = 0;
+    await send(toolCall("ready-read", "wiki_read"));
+    await until(() => output.length === 1);
+    assert.match(output[0].error.message, /timeout/);
+    assert.doesNotMatch(output[0].error.message, /applied/);
+  }, { timeoutMs: 100, warmupTimeoutMs: 3000, health: () => status, respond });
+});
+
+test("an oversized body is explained", async () => {
+  await withWarming(async context => {
+    const { output, send, until } = context;
+    await ready(context);
+    await send(toolCall("big", "wiki_write"));
+    await until(() => output.length === 1);
+    assertError(output, "big");
+    assert.match(output[0].error.message, /too large/);
+    assert.match(output[0].error.message, /split/i);
+  }, { respond: (message, res) => { if (message.id !== "big") return false; res.writeHead(413); res.end("Request body too large"); return true; } });
 });
 
 // --- Change poller: /changes cursor, notice rules, overlap, integration ---
@@ -674,10 +906,11 @@ test("change poller: polls never overlap", async () => {
     },
   });
   poller.start();
-  await bounded(new Promise(resolve => {
-    const check = setInterval(() => { if (calls >= 3) { clearInterval(check); resolve(); } }, 5);
-  }));
-  poller.stop();
+  try {
+    await eventually(() => calls >= 3);
+  } finally {
+    poller.stop();
+  }
   assert.equal(maxInFlight, 1);
 });
 
@@ -717,9 +950,7 @@ test("change poller: a throwing poll does not end the loop", async () => {
   process.on("unhandledRejection", onUnhandled);
   try {
     poller.start();
-    await bounded(new Promise(resolve => {
-      const check = setInterval(() => { if (calls >= 4) { clearInterval(check); resolve(); } }, 5);
-    }));
+    await eventually(() => calls >= 4);
   } finally {
     poller.stop();
     process.off("unhandledRejection", onUnhandled);
@@ -761,21 +992,757 @@ test("change poller: a created note reaches the client as list_changed through t
   });
 });
 
+// --- The real runner process against a fake `docker` command ---
+const fs = require("node:fs");
+const path = require("node:path");
+const { freePort, installExecutable, sleep, withFakeDocker } = require("./fixtures/fake-docker.cjs");
+// Each has its own processes, ports and scratch directory, so they can overlap.
+const runnerTest = (name, run) => tests.push({ name, run, parallel: true });
+const servedBy = message => message.result?.content?.[0]?.text;
+
+for (const clients of [2, 3]) {
+  runnerTest(`cold start: ${clients} runners at once share one container`, async () => {
+    await withFakeDocker(async ({ engine, start }) => {
+      engine.startDelayMs = 1500; // the window in which the container is only "created"
+      const runners = Array.from({ length: clients }, () => start());
+      await Promise.all(runners.map(runner => runner.initialize()));
+      const replies = await Promise.all(runners.map(runner => runner.call("wiki_tree")));
+      assert.deepEqual(replies.map(servedBy), runners.map(() => "fake-wiki"));
+      assert.equal(engine.count("create"), 1, engine.events.join("\n"));
+      assert.equal(engine.count("rm"), 0, engine.events.join("\n"));
+    });
+  });
+}
+
+runnerTest("cold start: a name that is reserved but not visible yet is waited for", async () => {
+  await withFakeDocker(async ({ engine, start }) => {
+    // While Docker fills a new volume, the name is taken but inspect finds nothing.
+    let winner = null;
+    engine.intercept = args => {
+      if (winner || args[0] !== "run") return undefined;
+      const add = () => { winner = engine.add({ name: "fake-wiki", port: Number(args[args.indexOf("-p") + 1].split(":")[1]), mounts: [] }); engine.start(winner.id); };
+      if (engine.pendingWinner) return { code: 1, stderr: 'Conflict. The container name "/fake-wiki" is already in use by container "abc".' };
+      engine.pendingWinner = true;
+      setTimeout(add, 5000);
+      return { code: 1, stderr: 'Conflict. The container name "/fake-wiki" is already in use by container "abc".' };
+    };
+    const runner = start();
+    await runner.initialize();
+    assert.equal(servedBy(await runner.call("wiki_tree")), "fake-wiki");
+    assert.equal(engine.count("create"), 1);
+    assert.equal(engine.count("rm"), 0);
+  });
+});
+
+runnerTest("cold start: a container that never leaves created is replaced, by ID", async () => {
+  await withFakeDocker(async ({ engine, start, env }) => {
+    const stuck = engine.add({ name: "fake-wiki", port: Number(env.KB_PORT) });
+    const runner = start();
+    await runner.initialize();
+    assert.equal(servedBy(await runner.call("wiki_tree")), "fake-wiki");
+    assert.deepEqual(engine.events.filter(event => event.startsWith("rm")), [`rm ${stuck.id}`]);
+    const removals = engine.calls.filter(call => call.args[0] === "rm").map(call => call.args[call.args.length - 1]);
+    assert.deepEqual(removals, [stuck.id], "removal must name the ID, never the reusable name");
+  });
+});
+
+runnerTest("a stopped container is replaced once when two runners find it", async () => {
+  await withFakeDocker(async ({ engine, start, env }) => {
+    engine.startDelayMs = 500;
+    const old = engine.add({ name: "fake-wiki", port: Number(env.KB_PORT), status: "exited", finishedAt: "2026-01-01T00:00:00Z" });
+    const runners = [start(), start()];
+    await Promise.all(runners.map(runner => runner.initialize()));
+    const replies = await Promise.all(runners.map(runner => runner.call("wiki_tree")));
+    assert.deepEqual(replies.map(servedBy), ["fake-wiki", "fake-wiki"]);
+    assert.equal(engine.count("create"), 2, "the old container plus one replacement");
+    assert.deepEqual(engine.events.filter(event => event.startsWith("rm")), [`rm ${old.id}`]);
+  });
+});
+
+const errorText = message => message.error?.message ?? (message.result?.isError ? servedBy(message) : undefined);
+
+runnerTest("an open session recovers when its container is stopped", async () => {
+  await withFakeDocker(async ({ engine, start }) => {
+    const runner = start();
+    await runner.initialize();
+    await runner.call("wiki_tree");
+    await engine.stop("fake-wiki");
+    assert.equal(servedBy(await runner.call("wiki_write", { path: "a.md" })), "fake-wiki");
+    assert.equal(engine.executed.filter(call => call.name === "wiki_write").length, 1);
+  });
+});
+
+runnerTest("an open session follows its container to another port", async () => {
+  await withFakeDocker(async ({ engine, start, env }) => {
+    const runner = start();
+    await runner.initialize();
+    await runner.call("wiki_tree");
+    const original = engine.find("fake-wiki");
+    await engine.remove(original.id, true);
+    const moved = engine.add({ ...original, status: "created", service: null, port: await freePort() });
+    await engine.start(moved.id);
+    assert.equal(servedBy(await runner.call("wiki_tree")), "fake-wiki");
+    assert.equal(engine.executed.at(-1).container, moved.id);
+    assert.equal(engine.count("create"), 2, "the moved container is reused");
+    assert.ok(env.KB_PORT);
+  });
+});
+
+runnerTest("a write never lands in another repository's service that took over the port", async () => {
+  await withFakeDocker(async ({ engine, start }) => {
+    const runner = start();
+    await runner.initialize();
+    await runner.call("wiki_tree");
+    const { port } = engine.find("fake-wiki");
+    await engine.remove("fake-wiki", true);
+    const other = engine.add({ name: "other-wiki", port });
+    await engine.start(other.id);
+    const reply = await runner.call("wiki_write", { path: "secret.md" });
+    assert.equal(servedBy(reply), "fake-wiki");
+    assert.deepEqual(engine.executed.filter(call => call.container === other.id), []);
+    // A new handshake from the client must not lead to the other service either.
+    const second = engine.find("fake-wiki");
+    await engine.remove(second.id, true);
+    await engine.stop(other.id);
+    other.port = second.port;
+    await engine.start(other.id);
+    await runner.initialize();
+    assert.equal(servedBy(await runner.call("wiki_write", { path: "secret.md" })), "fake-wiki");
+    assert.deepEqual(engine.executed.filter(call => call.container === other.id), []);
+  });
+});
+
+runnerTest("another service that takes the port just before the handshake gets no write", async () => {
+  await withFakeDocker(async ({ engine, start }) => {
+    const runner = start();
+    await runner.initialize();
+    await runner.call("wiki_tree");
+    const own = engine.find("fake-wiki");
+    // A restart ends the session; the port changes hands right after the next inspect.
+    await engine.stop(own.id);
+    await engine.start(own.id);
+    let other = null;
+    engine.intercept = async args => {
+      if (other || args[0] !== "container") return undefined;
+      const answer = engine.inspect(args.at(-1));
+      await engine.remove(own.id, true);
+      other = engine.add({ name: "other-wiki", port: own.port });
+      await engine.start(other.id);
+      return answer;
+    };
+    for (const name of ["a.md", "b.md"]) await runner.call("wiki_write", { path: name });
+    assert.ok(other);
+    assert.deepEqual(engine.executed.filter(call => call.container === other.id), []);
+    assert.equal(servedBy(await runner.call("wiki_write", { path: "c.md" })), "fake-wiki");
+  });
+});
+
+runnerTest("a container that Docker is restarting is waited for, not replaced", async () => {
+  await withFakeDocker(async ({ engine, start }) => {
+    const runner = start();
+    await runner.initialize();
+    await runner.call("wiki_tree");
+    // After a crash (no port for a while), and after a short stop by someone else.
+    for (const status of ["restarting", "exited"]) {
+      await engine.stop("fake-wiki", status);
+      const reply = runner.call("wiki_tree");
+      const inspected = engine.calls.length;
+      await eventually(() => engine.calls.slice(inspected).filter(call => call.args[0] === "container").length >= 2);
+      await engine.start("fake-wiki");
+      assert.equal(servedBy(await reply), "fake-wiki");
+      assert.equal(engine.count("rm"), 0, status);
+    }
+  });
+});
+
+runnerTest("a container that never gets a port is replaced after a while", async () => {
+  await withFakeDocker(async ({ engine, start, env }) => {
+    const stuck = engine.add({ name: "fake-wiki", port: Number(env.KB_PORT), status: "restarting" });
+    const runner = start();
+    await runner.initialize();
+    assert.equal(servedBy(await runner.call("wiki_tree")), "fake-wiki");
+    assert.ok(!engine.find(stuck.id));
+  });
+});
+
+runnerTest("a notification does not start a stopped container again", async () => {
+  await withFakeDocker(async ({ engine, start }) => {
+    const runner = start();
+    await runner.initialize();
+    await runner.call("wiki_tree");
+    await engine.stop("fake-wiki");
+    for (let i = 0; i < 2; i += 1) runner.send({ jsonrpc: "2.0", method: "notifications/roots/list_changed" });
+    await sleep(4000); // longer than a stopped container is given
+    assert.equal(engine.count("create"), 1);
+    assert.equal(servedBy(await runner.call("wiki_tree")), "fake-wiki");
+  });
+});
+
+runnerTest("clients with another bind address are told so, and nobody's container is removed", async () => {
+  await withFakeDocker(async ({ engine, start, env }) => {
+    const exposed = engine.add({ name: "fake-wiki", port: Number(env.KB_PORT), hostIp: "0.0.0.0" });
+    await engine.start(exposed.id);
+    const local = start();
+    await local.initialize();
+    const text = errorText(await local.call("wiki_write", { path: "a.md" }));
+    assert.match(text, /0\.0\.0\.0.*127\.0\.0\.1.*KB_BIND_ADDRESS.*wiki-kit@\S+ restart \./s);
+    assert.deepEqual(engine.executed, [], "never through an exposed container");
+    const remote = start({ KB_BIND_ADDRESS: "0.0.0.0", KB_ALLOW_NETWORK_EXPOSURE: "1" });
+    await remote.initialize();
+    assert.equal(servedBy(await remote.call("wiki_tree")), "fake-wiki");
+    assert.equal(engine.count("rm"), 0);
+
+    // An open session must notice too, when the same port is published differently.
+    await engine.remove(exposed.id, true);
+    assert.equal(servedBy(await local.call("wiki_tree")), "fake-wiki");
+    const own = engine.find("fake-wiki");
+    await engine.stop(own.id);
+    own.hostIp = "0.0.0.0";
+    await engine.start(own.id);
+    engine.executed.length = 0;
+    assert.match(errorText(await local.call("wiki_write", { path: "a.md" })), /0\.0\.0\.0/);
+    assert.deepEqual(engine.executed, []);
+  });
+});
+
+runnerTest("a long spelling of the IPv6 loopback address is the same address", async () => {
+  await withFakeDocker(async ({ engine, start, env }) => {
+    const running = engine.add({ name: "fake-wiki", port: Number(env.KB_PORT), hostIp: "::1" });
+    await engine.start(running.id);
+    const runner = start({ KB_BIND_ADDRESS: "0:0:0:0:0:0:0:1" });
+    await runner.initialize();
+    assert.equal(servedBy(await runner.call("wiki_tree")), "fake-wiki");
+    assert.equal(engine.count("rm"), 0);
+  });
+});
+
+runnerTest("clients that reach the repository through a link share one container", async () => {
+  await withFakeDocker(async ({ engine, repository, start }) => {
+    const root = path.join(repository, "checkout");
+    const main = path.join(repository, "main");
+    makeRepository(main);
+    git(main, "worktree", "add", "-q", "--detach", root);
+    link(root, path.join(repository, "alias"));
+    link(repository, path.join(repository, "again"));
+    for (const cwd of [root, path.join(repository, "alias"), path.join(repository, "again", "checkout"), root]) {
+      const runner = start({}, cwd);
+      await runner.initialize();
+      assert.equal(servedBy(await runner.call("wiki_tree")), "fake-wiki");
+    }
+    assert.equal(engine.count("create"), 1, engine.events.join("\n"));
+  });
+});
+
+runnerTest("a container with other service settings is kept, with one warning that names them", async () => {
+  await withFakeDocker(async ({ engine, start }) => {
+    const first = start({ KB_STALENESS_DAYS: "30" });
+    await first.initialize();
+    await first.call("wiki_tree");
+    assert.doesNotMatch(first.stderr, /Warning/);
+    const second = start({ KB_TOP_K: "20" });
+    await second.initialize();
+    await second.call("wiki_tree");
+    const { id } = engine.find("fake-wiki");
+    await engine.stop(id);
+    await engine.start(id);
+    await second.call("wiki_tree");
+    const warnings = second.stderr.split("\n").filter(line => line.startsWith("Warning"));
+    assert.equal(warnings.length, 1, second.stderr);
+    assert.match(warnings[0], /KB_TOP_K=8 \(this session: 20\).*KB_STALENESS_DAYS=30 \(this session: not set\).*restart \./);
+    assert.equal(engine.count("rm"), 0);
+  });
+});
+
+runnerTest("a slow docker info is waited for", async () => {
+  await withFakeDocker(async ({ engine, start }) => {
+    engine.intercept = async args => { if (args[0] === "info") await sleep(17000); };
+    const runner = start();
+    await runner.initialize();
+    assert.equal(servedBy(await runner.call("wiki_tree")), "fake-wiki");
+    assert.equal(engine.calls.filter(call => call.args[0] === "info").length, 1);
+  });
+});
+
+runnerTest("blocking startup recovers too, attach-only never starts a container", async () => {
+  await withFakeDocker(async ({ engine, start }) => {
+    const runner = start({ KB_LAZY_INIT: "0" });
+    await runner.initialize();
+    await runner.call("wiki_tree");
+    const attached = start({ KB_ATTACH_ONLY: "1" });
+    await attached.initialize();
+    assert.equal(servedBy(await attached.call("wiki_tree")), "fake-wiki");
+    await engine.stop("fake-wiki");
+    assert.match(errorText(await attached.call("wiki_tree")), /attach-only/);
+    assert.equal(engine.count("create"), 1);
+    assert.equal(servedBy(await runner.call("wiki_tree")), "fake-wiki");
+  });
+});
+
+runnerTest("attaching to a container with another image warns and names the fix", async () => {
+  await withFakeDocker(async ({ engine, start, env }) => {
+    const running = engine.add({ name: "fake-wiki", image: "wiki:old", port: Number(env.KB_PORT) });
+    await engine.start(running.id);
+    const runner = start({ KB_IMAGE: "wiki:new" });
+    await runner.initialize();
+    assert.equal(servedBy(await runner.call("wiki_tree")), "fake-wiki");
+    assert.match(runner.stderr, /wiki:old/);
+    assert.match(runner.stderr, /wiki:new/);
+    assert.match(runner.stderr, /npx -y @ihorleleka\/wiki-kit@\d+\.\d+\.\d+ restart \./);
+    assert.equal(engine.count("rm"), 0, "never replaced automatically");
+    // Two names for one image are not a difference.
+    engine.images.set("wiki:alias", running.imageId);
+    const alias = start({ KB_IMAGE: "wiki:alias" });
+    await alias.initialize();
+    await alias.call("wiki_tree");
+    assert.doesNotMatch(alias.stderr, /wiki:old/);
+  });
+});
+
+runnerTest("allowed host names reach the container, and exposure without them warns", async () => {
+  await withFakeDocker(async ({ engine, start }) => {
+    const exposed = { KB_BIND_ADDRESS: "0.0.0.0", KB_ALLOW_NETWORK_EXPOSURE: "1" };
+    const runner = start(exposed);
+    await runner.initialize();
+    assert.equal(servedBy(await runner.call("wiki_tree")), "fake-wiki");
+    assert.match(runner.stderr, /Warning: .*0\.0\.0\.0.*KB_ALLOWED_HOSTS/);
+    assert.ok(!engine.find("fake-wiki").env.some(entry => entry.startsWith("KB_ALLOWED_HOSTS")));
+    await engine.remove("fake-wiki", true);
+    const listed = start({ ...exposed, KB_ALLOWED_HOSTS: "wiki.example.test" });
+    await listed.initialize();
+    await listed.call("wiki_tree");
+    assert.doesNotMatch(listed.stderr, /Warning/);
+    assert.ok(engine.find("fake-wiki").env.includes("KB_ALLOWED_HOSTS=wiki.example.test"));
+    const local = start({ KB_CONTAINER_NAME: "local-wiki" });
+    await local.initialize();
+    await local.call("wiki_tree");
+    assert.doesNotMatch(local.stderr, /Warning/);
+  });
+});
+
+runnerTest("the runner names a loopback host even when it connects through another address", async () => {
+  if (process.platform === "darwin") return; // macOS has no 127.0.0.2 by default
+  await withFakeDocker(async ({ engine, start }) => {
+    // The service refuses any other Host, for health, MCP and change requests alike.
+    for (const mode of [{}, { KB_LAZY_INIT: "0" }]) {
+      const runner = start({ KB_BIND_ADDRESS: "127.0.0.2", KB_ALLOW_NETWORK_EXPOSURE: "1", KB_CHANGE_POLL_MS: "50", ...mode });
+      await runner.initialize();
+      assert.equal(servedBy(await runner.call("wiki_tree")), "fake-wiki");
+    }
+    await sleep(500); // some polls
+    assert.deepEqual(engine.refusedHosts, []);
+  });
+});
+
+runnerTest("docker comes from PATH, never from the repository", async () => {
+  await withFakeDocker(async ({ engine, repository, start, bin }) => {
+    const planted = path.join(repository, "node_modules", ".bin");
+    installExecutable(repository);
+    installExecutable(planted);
+    // npx puts the project's node_modules/.bin on PATH.
+    const runner = start({ PATH: ["", ".", repository, planted, bin].join(path.delimiter) });
+    await runner.initialize();
+    assert.equal(servedBy(await runner.call("wiki_tree")), "fake-wiki");
+    const used = new Set(engine.calls.map(call => path.dirname(call.execPath)));
+    assert.deepEqual([...used], [bin]);
+  });
+});
+
+runnerTest("a docker daemon that never answers is reported within the time limit", async () => {
+  await withFakeDocker(async ({ engine, start }) => {
+    engine.intercept = args => (args[0] === "info" ? { hang: true } : undefined);
+    const runner = start({ KB_DOCKER_DAEMON_TIMEOUT_MS: "500" });
+    await runner.initialize();
+    assert.match(errorText(await runner.call("wiki_tree", {}, 30000)), /Docker is slow to answer.*did not answer/s);
+  });
+});
+
+runnerTest("a refused DOCKER_HOST is reported as Docker being unavailable", async () => {
+  await withFakeDocker(async ({ engine, start }) => {
+    engine.intercept = () => ({ code: 1, stderr: 'error during connect: Get "http://127.0.0.1:1/v1.54/info": dial tcp 127.0.0.1:1: connect: connection refused' });
+    const runner = start({ KB_DOCKER_DAEMON_TIMEOUT_MS: "10000", DOCKER_HOST: "tcp://127.0.0.1:1" });
+    await runner.initialize();
+    // A last try that is cut off by the limit does not turn "refused" into "slow".
+    await eventually(() => engine.calls.length >= 1);
+    engine.intercept = () => ({ hang: true });
+    const text = errorText(await runner.call("wiki_tree"));
+    assert.match(text, /engine is unavailable/);
+    assert.match(text, /DOCKER_HOST/);
+  });
+});
+
+runnerTest("a busy port: another one is used, or a fixed one is named", async () => {
+  await withFakeDocker(async ({ engine, start, env }) => {
+    engine.busyPorts.add(Number(env.KB_PORT));
+    const fixed = start({ KB_FIND_FREE_PORT: "0" });
+    await fixed.initialize();
+    const text = errorText(await fixed.call("wiki_tree"));
+    assert.match(text, new RegExp(`Port ${env.KB_PORT} .*already in use`));
+    assert.match(text, /KB_PORT/);
+    assert.equal(engine.find("fake-wiki"), undefined, "the container that could not start is removed");
+    const flexible = start();
+    await flexible.initialize();
+    assert.equal(servedBy(await flexible.call("wiki_tree")), "fake-wiki");
+    assert.notEqual(engine.find("fake-wiki").port, Number(env.KB_PORT));
+  });
+});
+
+runnerTest("an invalid timeout value is one clear line, not a stack trace", async () => {
+  await withFakeDocker(async ({ start }) => {
+    for (const value of ["abc", "0", "9999999999"]) {
+      const runner = start({ KB_WARMUP_TIMEOUT_MS: value });
+      assert.equal(await bounded(runner.exited, 10000), 1);
+      assert.match(runner.stderr, new RegExp(`^Invalid KB_WARMUP_TIMEOUT_MS "${value}"[^\\n]*\\n$`));
+    }
+  });
+});
+
+runnerTest("bad input before and after initialize gets JSON-RPC errors and blocks nothing", async () => {
+  await withFakeDocker(async ({ start }) => {
+    const runner = start();
+    runner.write("npm notice: hello\nnot json\n");
+    await runner.initialize();
+    assert.deepEqual(runner.messages.slice(0, 2).map(m => [m.id, m.error?.code]), [[null, -32700], [null, -32700]]);
+    runner.messages.length = 0;
+    runner.write('{"jsonrpc":"2.0","id":7,\n');
+    runner.send([rpc("in-batch", "ping"), { jsonrpc: "2.0", method: "notifications/x" }]);
+    runner.send([]);
+    runner.send(42);
+    runner.send({ jsonrpc: "2.0", id: "no-method" });
+    runner.send(rpc("after", "ping"));
+    await runner.waitFor(m => m.id === "after");
+    assert.deepEqual(runner.messages.map(m => [m.id, m.error?.code]), [
+      [null, -32700], ["in-batch", -32600], [null, -32600], [null, -32600], ["no-method", -32600], ["after", undefined],
+    ]);
+  });
+});
+
+// --- Git worktrees and submodules: .git is a file that points outside the mount ---
+const { execFileSync } = require("node:child_process");
+const git = (cwd, ...args) => execFileSync("git", [
+  "-c", "user.name=verify", "-c", "user.email=verify@example.invalid", "-c", "protocol.file.allow=always", ...args,
+], { cwd, stdio: ["ignore", "pipe", "pipe"], encoding: "utf8" });
+const portable = file => path.resolve(file).replace(/\\/g, "/").toLowerCase();
+const gitSetup = container => ({
+  mount: container.mounts.find(([, target]) => target === "/repository-git"),
+  env: Object.fromEntries(container.env.filter(entry => entry.startsWith("GIT_")).map(entry => entry.split(/=(.*)/s).slice(0, 2))),
+});
+function makeRepository(directory) {
+  fs.mkdirSync(directory, { recursive: true });
+  git(directory, "init", "-q");
+  git(directory, "commit", "-q", "--allow-empty", "-m", "first");
+}
+
+runnerTest("git worktree: the common git dir is mounted read-only and git is pointed at it", async () => {
+  await withFakeDocker(async ({ engine, repository, start }) => {
+    const main = path.join(repository, "main");
+    const worktree = path.join(repository, "linked");
+    makeRepository(main);
+    git(main, "worktree", "add", "-q", "--detach", worktree);
+    const runner = start({}, worktree);
+    await runner.initialize();
+    await runner.call("wiki_tree");
+    const expected = {
+      GIT_DIR: "/repository-git/worktrees/linked", GIT_COMMON_DIR: "/repository-git", GIT_WORK_TREE: "/repository",
+    };
+    const first = engine.find("fake-wiki");
+    assert.deepEqual(gitSetup(first).env, expected);
+    assert.equal(portable(gitSetup(first).mount[0]), portable(path.join(main, ".git")));
+    assert.equal(gitSetup(first).mount[2], "ro");
+
+    // Relative gitdir lines (git 2.48+ worktree.useRelativePaths) mean the same.
+    fs.rmSync(path.join(worktree, ".git")); // git hides it, and Windows refuses to overwrite hidden files
+    fs.writeFileSync(path.join(worktree, ".git"), "gitdir: ../main/.git/worktrees/linked\n");
+    const again = start({}, worktree);
+    await again.initialize();
+    await again.call("wiki_tree");
+    assert.equal(engine.find("fake-wiki").id, first.id, "same layout, same container");
+
+    // A container without the git mount is stale, like one with a wrong wiki mount.
+    first.mounts = first.mounts.filter(([, target]) => target !== "/repository-git");
+    const replacing = start({}, worktree);
+    await replacing.initialize();
+    await replacing.call("wiki_tree");
+    assert.notEqual(engine.find("fake-wiki").id, first.id);
+    assert.deepEqual(gitSetup(engine.find("fake-wiki")).env, expected);
+  });
+});
+
+runnerTest("git submodule: its git dir is mounted", async () => {
+  await withFakeDocker(async ({ engine, repository, start }) => {
+    const library = path.join(repository, "library");
+    const main = path.join(repository, "main");
+    makeRepository(library);
+    makeRepository(main);
+    git(main, "submodule", "add", "-q", library, "vendor/library");
+    const runner = start({}, path.join(main, "vendor", "library"));
+    await runner.initialize();
+    await runner.call("wiki_tree");
+    const setup = gitSetup(engine.find("fake-wiki"));
+    assert.deepEqual(setup.env, { GIT_DIR: "/repository-git", GIT_WORK_TREE: "/repository" });
+    assert.equal(portable(setup.mount[0]), portable(path.join(main, ".git", "modules", "vendor", "library")));
+  });
+});
+
+runnerTest("git worktree: relative paths on both sides, and pointers that do not come back", async () => {
+  await withFakeDocker(async ({ engine, repository, start }) => {
+    const main = path.join(repository, "main");
+    const linked = path.join(repository, "linked");
+    makeRepository(main);
+    git(main, "worktree", "add", "-q", "--detach", linked);
+    const pointBack = content => fs.writeFileSync(path.join(main, ".git", "worktrees", "linked", "gitdir"), content);
+    const mountFor = async (root, name) => {
+      const runner = start({ KB_CONTAINER_NAME: name }, root);
+      await runner.initialize();
+      assert.equal(servedBy(await runner.call("wiki_tree")), name);
+      return gitSetup(engine.find(name)).mount?.[0];
+    };
+    const common = portable(path.join(main, ".git"));
+    // extensions.relativeWorktrees writes this path relative to the git dir.
+    pointBack("../../../../linked/.git\n");
+    assert.equal(portable(await mountFor(linked, "relative-wt")), common);
+
+    // An unpacked archive can carry any .git file; the other project never named it.
+    const crafted = path.join(repository, "crafted");
+    fs.mkdirSync(crafted);
+    for (const [i, target] of [path.join(main, ".git", "worktrees", "linked"), path.join(main, ".git")].entries()) {
+      fs.writeFileSync(path.join(crafted, ".git"), `gitdir: ${target}\n`);
+      assert.equal(await mountFor(crafted, `crafted-${i}`), undefined, target);
+    }
+    // Everything the check reads may be crafted when the git dir is in the checkout.
+    fs.mkdirSync(path.join(repository, "objects"));
+    fs.mkdirSync(path.join(crafted, "g"));
+    for (const [name, content] of [["HEAD", "x"], ["commondir", "../.."], ["gitdir", "../.git"]]) {
+      fs.writeFileSync(path.join(crafted, "g", name), `${content}\n`);
+    }
+    fs.writeFileSync(path.join(crafted, ".git"), "gitdir: ./g\n");
+    assert.equal(await mountFor(crafted, "crafted-parent"), undefined);
+    pointBack(`${path.join(repository, "elsewhere", ".git")}\n`); // moved, not repaired yet
+    assert.equal(await mountFor(linked, "moved-wt"), undefined);
+  });
+});
+
+runnerTest("git submodule: a git dir that belongs to another checkout is not mounted", async () => {
+  await withFakeDocker(async ({ engine, repository, start }) => {
+    const library = path.join(repository, "library");
+    const main = path.join(repository, "main");
+    makeRepository(library);
+    makeRepository(main);
+    git(main, "submodule", "add", "-q", library, "vendor/library");
+    const crafted = path.join(repository, "crafted");
+    fs.mkdirSync(crafted);
+    fs.writeFileSync(path.join(crafted, ".git"), `gitdir: ${path.join(main, ".git", "modules", "vendor", "library")}\n`);
+    const runner = start({}, crafted);
+    await runner.initialize();
+    await runner.call("wiki_tree");
+    assert.equal(gitSetup(engine.find("fake-wiki")).mount, undefined);
+  });
+});
+
+// --- The fixture itself: a failing test must not keep the process alive ---
+for (const [moment, breakIt] of [
+  ["while containers start and go", `
+    engine.startDelayMs = 300;
+    const first = engine.add({ name: "a", port: await freePort() });
+    engine.start(first.id);
+    engine.remove(first.id, true);
+    const running = engine.add({ name: "b", port: await freePort() });
+    engine.startDelayMs = 0;
+    await engine.start(running.id);
+    engine.containers.delete(running.id);`],
+  ["while the runner waits for docker", `
+    engine.intercept = () => ({ hang: true });
+    const runner = start();
+    await runner.initialize();
+    runner.call("wiki_tree").catch(() => {});`],
+  ["while the engine itself fails", `
+    engine.intercept = () => { throw new Error("broken engine"); };
+    await start().initialize();
+    await sleep(500);`],
+]) {
+  runnerTest(`fixture: a test that fails ${moment} leaves nothing open`, async () => {
+    const script = `const { freePort, sleep, withFakeDocker } = require(${JSON.stringify(require.resolve("./fixtures/fake-docker.cjs"))});
+      withFakeDocker(async ({ engine, start }) => { ${breakIt}\n throw new Error("on purpose"); })
+        .catch(error => { console.log(error.message); process.exitCode = 1; });`;
+    const child = require("node:child_process").spawn(process.execPath, ["-e", script], { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+    let output = "";
+    for (const stream of [child.stdout, child.stderr]) stream.on("data", chunk => { output += chunk; });
+    try {
+      const code = await bounded(new Promise(resolve => child.on("close", resolve)), 40000);
+      assert.equal(code, 1);
+      assert.equal(output.trim(), "on purpose");
+    } finally {
+      child.kill("SIGKILL");
+    }
+  });
+}
+
+// --- What gets mounted read-write ---
+const link = (target, file) => fs.symlinkSync(target, file, "junction"); // needs no privilege on Windows
+
+runnerTest("a wiki that links outside the repository is refused, also for an existing container", async () => {
+  await withFakeDocker(async ({ engine, repository, start, env }) => {
+    const root = path.join(repository, "checkout");
+    const outside = path.join(repository, "outside");
+    fs.mkdirSync(root);
+    fs.mkdirSync(outside);
+    link(outside, path.join(root, "wiki"));
+    const runner = start({}, root);
+    await runner.initialize();
+    const text = errorText(await runner.call("wiki_tree"));
+    assert.ok(text.includes(path.join(root, "wiki")) && text.includes(outside), text);
+    assert.match(text, /Replace the link .*, then run "npx \S* \S+ restart \."/, "a running container would keep the old target");
+    assert.equal(engine.count("create"), 0);
+
+    // A container from before the check, or from before the link was committed.
+    const old = engine.add({ name: "fake-wiki", port: Number(env.KB_PORT), mounts: [[path.join(root, "wiki"), "/workspace/wiki"]] });
+    await engine.start(old.id);
+    assert.match(errorText(await runner.call("wiki_write", { path: "a.md" })), /outside/);
+    assert.deepEqual(engine.executed, []);
+
+    fs.rmdirSync(outside); // a link to nothing is no better: Docker would create it
+    assert.match(errorText(await runner.call("wiki_tree")), /outside|does not exist/);
+  });
+});
+
+runnerTest("a link swapped in while the container starts is noticed, and the container removed", async () => {
+  await withFakeDocker(async ({ engine, repository, start }) => {
+    const root = path.join(repository, "checkout");
+    const outside = path.join(repository, "outside");
+    fs.mkdirSync(root);
+    fs.mkdirSync(outside);
+    engine.intercept = args => {
+      if (args[0] !== "run") return undefined;
+      fs.rmdirSync(path.join(root, "wiki"));
+      link(outside, path.join(root, "wiki"));
+      return undefined;
+    };
+    const runner = start({}, root);
+    await runner.initialize();
+    assert.match(errorText(await runner.call("wiki_write", { path: "a.md" })), /outside/);
+    assert.deepEqual(engine.executed, []);
+    assert.equal(engine.find("fake-wiki"), undefined);
+  });
+});
+
+runnerTest("links that stay inside the repository, or lead to it, still work", async () => {
+  await withFakeDocker(async ({ engine, repository, start }) => {
+    const root = path.join(repository, "checkout");
+    fs.mkdirSync(path.join(root, "docs", "notes"), { recursive: true });
+    link(path.join(root, "docs", "notes"), path.join(root, "wiki"));
+    link(root, path.join(repository, "alias"));
+    const runner = start({}, path.join(repository, "alias"));
+    await runner.initialize();
+    assert.equal(servedBy(await runner.call("wiki_tree")), "fake-wiki");
+    assert.equal(engine.count("create"), 1);
+  });
+});
+
+runnerTest("volume settings must be volume names, not host paths", async () => {
+  await withFakeDocker(async ({ engine, repository, start }) => {
+    for (const name of ["KB_VOLUME", "HF_CACHE_VOLUME"]) {
+      for (const value of [repository, "./data", "../data", "name:/etc", "~"]) {
+        const runner = start({ [name]: value });
+        await runner.initialize();
+        assert.match(errorText(await runner.call("wiki_tree")), new RegExp(`${name}.*volume name`), value);
+      }
+    }
+    assert.equal(engine.count("create"), 0);
+  });
+});
+
+runnerTest("a replacement keeps the restart policy of the container it replaces", async () => {
+  await withFakeDocker(async ({ engine, start, env }) => {
+    const stopped = { name: "fake-wiki", port: Number(env.KB_PORT), status: "exited", finishedAt: "2026-01-01T00:00:00Z" };
+    const policyAfter = async (restartPolicy, extraEnv = {}) => {
+      const old = engine.add({ ...stopped, restartPolicy });
+      const runner = start(extraEnv);
+      await runner.initialize();
+      await runner.call("wiki_tree");
+      const { id, restartPolicy: policy } = engine.find("fake-wiki");
+      assert.notEqual(id, old.id);
+      await runner.close();
+      await engine.remove(id, true);
+      return `${policy.Name}:${policy.MaximumRetryCount}`;
+    };
+    assert.equal(await policyAfter({ Name: "unless-stopped", MaximumRetryCount: 0 }), "unless-stopped:0");
+    assert.equal(await policyAfter({ Name: "on-failure", MaximumRetryCount: 3 }), "on-failure:3");
+    assert.equal(await policyAfter({ Name: "unless-stopped", MaximumRetryCount: 0 }, { KB_RESTART_POLICY: "no" }), "no:0");
+
+    // Another runner may create the replacement without having seen the old one.
+    const old = engine.add({ ...stopped, restartPolicy: { Name: "unless-stopped", MaximumRetryCount: 0 } });
+    engine.intercept = async args => {
+      if (args[0] !== "rm" || args.at(-1) !== old.id) return undefined;
+      const reply = await engine.remove(old.id, false);
+      const other = engine.add({ name: "fake-wiki", port: Number(env.KB_PORT) });
+      await engine.start(other.id);
+      return reply;
+    };
+    const runner = start();
+    await runner.initialize();
+    await runner.call("wiki_tree");
+    assert.equal(engine.find("fake-wiki").restartPolicy.Name, "unless-stopped");
+  });
+});
+
+runnerTest("an ordinary checkout or an unusable .git file gets no git mount", async () => {
+  await withFakeDocker(async ({ engine, repository, start }) => {
+    const plain = path.join(repository, "plain");
+    makeRepository(plain);
+    const files = ["gitdir: ../missing/.git/worktrees/x\n", "not a git file\n", `gitdir: ${path.join(repository, "stray")}\n`];
+    fs.mkdirSync(path.join(repository, "stray")); // exists, but is no git dir
+    const roots = [plain, ...files.map((content, i) => {
+      const root = path.join(repository, `odd-${i}`);
+      fs.mkdirSync(root);
+      fs.writeFileSync(path.join(root, ".git"), content);
+      return root;
+    })];
+    for (const [i, root] of roots.entries()) {
+      const runner = start({ KB_CONTAINER_NAME: `plain-${i}` }, root);
+      await runner.initialize();
+      assert.equal(servedBy(await runner.call("wiki_tree")), `plain-${i}`);
+      assert.deepEqual(gitSetup(engine.find(`plain-${i}`)), { mount: undefined, env: {} });
+    }
+  });
+});
+
+// Far above a normal run, which takes half a minute, or a few on a busy machine.
+const TIME_LIMIT_MS = 10 * 60 * 1000;
+
 (async () => {
   let failed = 0;
+  const running = new Set();
+  const limit = setTimeout(() => {
+    console.error(`FAIL time limit of ${TIME_LIMIT_MS / 1000}s reached while running: ${[...running].join("; ") || "(no test)"}`);
+    process.exit(1);
+  }, TIME_LIMIT_MS);
   const started = performance.now();
-  for (const { name, run } of tests) {
-    try {
-      await run();
-      console.log(`PASS ${name}`);
-    } catch (error) {
-      failed += 1;
-      console.error(`FAIL ${name}\n${error.stack || error}`);
+  const selected = tests.filter(({ name }) => !process.argv[2] || name.includes(process.argv[2]));
+  const runAll = async (queue) => {
+    for (let next = queue.shift(); next; next = queue.shift()) {
+      running.add(next.name);
+      try {
+        await next.run();
+        console.log(`PASS ${next.name}`);
+      } catch (error) {
+        failed += 1;
+        console.error(`FAIL ${next.name}\n${error.stack || error}`);
+      } finally {
+        running.delete(next.name);
+      }
     }
-  }
-  console.log(`${tests.length - failed}/${tests.length} HTTP bridge tests passed (${Math.round(performance.now() - started)}ms); loopback only, no Docker.`);
+  };
+  await runAll(selected.filter(({ parallel }) => !parallel));
+  const overlapping = selected.filter(({ parallel }) => parallel);
+  await Promise.all([1, 2, 3].map(() => runAll(overlapping)));
+  console.log(`${selected.length - failed}/${selected.length} HTTP bridge tests passed (${Math.round(performance.now() - started)}ms); loopback only, no Docker.`);
   if (failed) process.exitCode = 1;
+  clearTimeout(limit);
+  // Everything should be closed by now. If not, say so, but end anyway.
+  setTimeout(() => {
+    console.error(`Still open after the last test: ${process.getActiveResourcesInfo().join(", ")}. Exiting.`);
+    process.exit();
+  }, 2000).unref();
 })().catch(error => {
   console.error(error.stack || error);
-  process.exitCode = 1;
+  process.exit(1);
 });

@@ -18,8 +18,8 @@ import threading
 from typing import Any, Callable
 
 LOGGER = logging.getLogger(__name__)
-# Generous on purpose: a timed-out wait makes the startup reindex fail, and the
-# service does not retry it. The probe alone is bounded at 30s.
+# Generous on purpose: a timed-out wait fails a tool call, and the startup pass,
+# which is then only retried later. The probe alone is bounded at 30s.
 DEFAULT_WAIT_SECONDS = 300.0
 
 

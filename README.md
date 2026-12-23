@@ -5,7 +5,7 @@ short Markdown notes about contracts, decisions, rules, and runbooks in `wiki/`;
 agents search them before making decisions and update them when those things
 change. Search runs in a local Docker container, one per repository.
 
-Works with Claude Code, Codex, OpenCode, VS Code, and DeepSeek Harness.
+Works with Claude Code, VS Code, Codex, OpenCode, and DeepSeek Harness.
 
 ## Requirements
 
@@ -20,36 +20,71 @@ From your repository root, with Docker running:
 npx -y @ihorleleka/wiki-kit install .
 ```
 
-Already installed? Update to the latest version the same way; it pins the new version in every
-config and removes files older versions left behind:
+To update to the latest version later:
 
 ```bash
 npx -y @ihorleleka/wiki-kit@latest update .
 ```
 
-The installer adds the `wiki` skill and a `wiki-manager` MCP entry (`.mcp.json`, plus `.vscode/mcp.json`).
-Every entry runs `npx -y @ihorleleka/wiki-kit@<version> mcp`, so no scripts are copied into your repo.
-The `wiki/` folder is created when the container first starts. Your existing instructions and MCP
-servers are kept, and wiki-only text left in `AGENTS.md`/`CLAUDE.md` by older versions is removed.
-Commit the result.
+Both add the `wiki` skill, connect the clients marked "yes" below to the wiki,
+and start the container. Your own instructions, MCP servers, and settings are
+kept. If something is in the way, such as a `wiki` skill of your own, they stop, say why
+and change nothing. Commit the result, then open a new agent session in the repository root and
+check that the `wiki_*` tools are listed (`/mcp` in Claude Code).
 
-Then open a new agent session in the repository root and check that the
-`wiki_*` tools are listed (`/mcp` in Claude Code). Accept the project MCP trust
-prompt if your client shows one.
+| Client | Set up by the installer | What you do | Call the skill |
+|---|---|---|---|
+| Claude Code | yes, `.mcp.json` | approve the project server when asked | `/wiki` |
+| VS Code | yes, `.mcp.json` and `.vscode/mcp.json` | approve the server if asked | `/wiki` |
+| Codex | no | add the entry below and trust the project | `$wiki` |
+| OpenCode | no | add the entry below | `@wiki` |
+| DeepSeek Harness | yes, `.mcp.json` | add the [bundle](#deepseek-harness) | `$wiki <question>` |
+
+### Codex and OpenCode
+
+The installer prints the entry to add, with the current version filled in. Later
+updates change only that version. You add it once per repository:
+
+`.codex/config.toml`
+
+```toml
+[mcp_servers.wiki-manager]
+command = "npx"
+args = ["-y", "@ihorleleka/wiki-kit@<version>", "mcp"]
+startup_timeout_sec = 150.0
+tool_timeout_sec = 120.0
+```
+
+`opencode.json`
+
+```json
+{
+  "mcp": {
+    "wiki-manager": {
+      "type": "local",
+      "command": ["npx", "-y", "@ihorleleka/wiki-kit@<version>", "mcp"],
+      "timeout": 150000
+    }
+  }
+}
+```
+
+Codex ignores a project's `.codex/config.toml` until you trust the project.
 
 ### With APM
 
-The repository is also an [APM](https://github.com/microsoft/apm) package (`apm.yml`, `skills/wiki/`)
-that declares the same `wiki-manager` entry, so APM writes the skill and the MCP configs for every
-target it supports (Claude Code, Copilot, Codex, opencode, Cursor, Gemini):
+The repository is also an [APM](https://github.com/microsoft/apm) package. APM
+writes the skill and the MCP entry for the clients you target, including Codex,
+OpenCode, Cursor, and Gemini:
 
 ```bash
 apm install ihorleleka/Local-Rag-Wiki
 ```
 
-APM holds back MCP servers declared by dependencies until you approve them (`apm approve`) or
-re-declare the entry in your own `apm.yml`. VS Code has no APM target; run the `npx` installer for
-`.vscode/mcp.json`.
+Installed directly like this, the MCP server is configured at once, with no
+approval step. APM asks for approval only when another package brings this one
+in: run `apm approve`, or declare the server in your own `apm.yml`. The container
+starts with the first agent session.
 
 ### Across several repositories
 
@@ -58,25 +93,8 @@ re-declare the entry in your own `apm.yml`. VS Code has no APM target; run the `
 ## Day-to-day use
 
 You mostly don't need to do anything: agents load the `wiki` skill when a
-decision depends on project knowledge. In Claude Code you can also type `/wiki`;
-other clients use `$wiki`.
-
-Clients that read MCP resources also see every note as `wiki://notes/<path>`,
-plus `wiki://tree` and `wiki://schema`, with no client-specific setup. The list
-is paged (`KB_RESOURCE_PAGE_SIZE`, default 200), and clients can subscribe: when
-notes are created, renamed, edited or deleted, the runner sends
-`notifications/resources/list_changed` and `notifications/resources/updated`
-within a few seconds of the index catching up (`KB_CHANGE_POLL_MS`, default 3000).
-
-Notes may declare `relations:` (`depends_on`, `implements`, `owns`, `supersedes`,
-`affects`) in frontmatter. `wiki://graph` serves the resulting graph of notes and
-entities, and `wiki_search` with `relations: true` adds each result's incoming and
-outgoing relations. `wiki_verify` records a commit-anchored check in a note's
-`verification` frontmatter block, and `wiki://verification` lists the notes worth
-re-checking (changed evidence, changed dependencies, uncertain, never verified,
-stale); it follows a new commit within one watch interval while the service runs
-(`KB_WATCH_INTERVAL_SECONDS`, default 15; `0` disables the watcher, and then
-commits are picked up only at startup). The tool contract is version 11.
+decision depends on project knowledge. You can also call it yourself, as shown in
+the table above.
 
 Good notes are short (about 60-100 lines) and record what is expensive to
 rediscover from code:
@@ -87,7 +105,12 @@ rediscover from code:
 - operating procedures and costly debugging findings
 
 Most commits need no wiki change. Ask your agent to update the wiki when a
-contract, decision, or rule changes, and to check note health with:
+contract, decision, or rule changes.
+
+Notes can go out of date. When code that a checked note cites changes, the note is
+queued for another look: ask your agent to "verify the wiki" from time to time,
+after your changes are committed (after the merge, if you squash). To check the
+notes for errors yourself:
 
 ```bash
 npx -y @ihorleleka/wiki-kit schema-report .
@@ -101,16 +124,21 @@ npx -y @ihorleleka/wiki-kit doctor . --live
 npx -y @ihorleleka/wiki-kit restart .
 ```
 
-- **`wiki_*` tools missing:** start the service with `start .`, then open a new
-  session (or reconnect with `/mcp`). Clients read MCP config from the folder
-  they start in, so open the repository root, not a parent folder.
-- **"Warming up" errors:** the container is still starting (the first start
-  downloads an ~80 MB model). Retry in a minute.
+- **`wiki_*` tools missing:** the client did not start the server. Open the
+  repository root, not a parent folder, approve the server or trust the project,
+  and start a new session (or reconnect with `/mcp`). `doctor .` checks the
+  config files.
+- **Tools listed, but calls fail:** the error says why; usually Docker is not
+  running. Start it and repeat the request in the same session.
+- **"Warming up" errors:** the container is still starting. Retry in a minute.
 - **Slow first call after a reboot:** use `start . --keep-warm` to keep the
-  container running across restarts.
-- **Search without MCP:** `npx -y @ihorleleka/wiki-kit search . "<query>"`.
+  container running across restarts. To undo it, run `stop .`, then `start .`.
+- **Search without MCP:** `npx -y @ihorleleka/wiki-kit search . "<query>"`. If the
+  wiki is not running, this starts a temporary container, and the first run has
+  to index all notes.
 
-`start .`, `stop .`, and `pull .` work the same way.
+`start .`, `stop .`, and `pull .` work the same way. An open agent session starts
+a stopped container again when it next needs it.
 
 ## DeepSeek Harness
 
@@ -120,9 +148,11 @@ Install the bundle once into the DSH profile you use, then restart it:
 dsh plugin --profile web add @ihorleleka/wiki-kit
 ```
 
-Open an installed repository as the workspace; the bundle reads the `wiki-manager` entry from `.mcp.json`. The wiki tools appear on the first
-prompt, and relevant notes are suggested automatically; prefix a prompt with
-`$wiki ` to always search.
+Open an installed repository as the workspace. Your first prompt there starts its
+wiki, without a separate approval; the model gets the `wiki_*` tools from its
+second step, or later if the container is still starting. Relevant notes are
+suggested automatically. Prefix a prompt with `$wiki ` to search always.
+Subagents have no wiki tools.
 
 ## More
 
