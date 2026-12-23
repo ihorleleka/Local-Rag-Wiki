@@ -1333,7 +1333,9 @@ function fakeDocker(name, extraEnv = {}) {
   const state = path.join(ARTIFACTS_ROOT, `verify-service-${name}-state`);
   prepareScratch(root);
   prepareScratch(state);
-  writeFiles(dir, FAKE_DOCKER);
+  // Written once: fakes that run side by side share these files, and a command that
+  // loads one while it is being rewritten runs an empty script and succeeds.
+  if (!fs.existsSync(path.join(dir, "docker.js"))) writeFiles(dir, FAKE_DOCKER);
   const bin = path.join(dir, "bin");
   placeDocker(bin);
   const env = {
