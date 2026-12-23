@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { isUpdateCheckEnabled } from '../../runtime/update-check.js'
 
 /** Claude-format project MCP file; the one definition every client shares. */
 export const MCP_CONFIG_FILE = '.mcp.json'
@@ -17,7 +18,7 @@ const ARCHIVE_NAME = /\.(?:tgz|tar|tar\.gz)$/i
 // npx takes .npmrc and node_modules/.bin from the package around its working
 // directory. This one is empty, so neither the repository nor a package.json in
 // the home directory can redirect or break it; the user's ~/.npmrc still applies.
-const NPX_DIRECTORY = fileURLToPath(new URL('./npx', import.meta.url))
+export const NPX_DIRECTORY = fileURLToPath(new URL('./npx', import.meta.url))
 
 // DSH starts this server without asking the user, so a repository may tune the
 // wiki but must not run code, expose the network, mount host paths, or touch
@@ -28,8 +29,8 @@ const REPOSITORY_ENV = new Set([
   'KB_FIND_FREE_PORT', 'KB_HEALTH_TIMEOUT_MS', 'KB_HYBRID_SEARCH', 'KB_LAZY_INIT', 'KB_LEXICAL_CANDIDATES',
   'KB_LEXICAL_MIN_SCORE', 'KB_LEXICAL_WEIGHT', 'KB_MERGE_ADJACENT_WINDOW', 'KB_MIN_RELEVANCE', 'KB_NOTE_MAX_LINES',
   'KB_PENDING_MAX_DAYS', 'KB_PORT', 'KB_RERANKER', 'KB_RERANKER_TOP_N', 'KB_RESOURCE_PAGE_SIZE',
-  'KB_RRF_K', 'KB_STALENESS_DAYS', 'KB_STALENESS_KINDS', 'KB_TOP_K', 'KB_WARMUP_TIMEOUT_MS',
-  'KB_WATCH_INTERVAL_SECONDS',
+  'KB_RRF_K', 'KB_STALENESS_DAYS', 'KB_STALENESS_KINDS', 'KB_TOP_K', 'KB_UPDATE_CHECK',
+  'KB_WARMUP_TIMEOUT_MS', 'KB_WATCH_INTERVAL_SECONDS',
 ])
 const USER_ONLY_ENV = new Map([
   ['KB_IMAGE', 'it selects the code that runs'],
@@ -110,6 +111,8 @@ function normalizeWikiServer(workspace, value) {
     args: [...args],
     env: {
       ...normalizeEnv(value.env, `${label}.env`),
+      // The bundle decides the version here, so the runner offers none.
+      KB_UPDATE_CHECK: '0',
       // npx does not start in the workspace, so the runner gets it by name.
       KB_WORKSPACE_ROOT: workspaceReal,
       // Windows looks for programs in the working directory first, and older
@@ -144,5 +147,14 @@ export function loadWorkspaceWikiMcp(workspaceInput) {
   if (!isRecord(servers) || !Object.hasOwn(servers, WIKI_SERVER_NAME)) {
     return { configPath: file, server: undefined }
   }
-  return { configPath: file, server: normalizeWikiServer(workspace, servers[WIKI_SERVER_NAME]) }
+  const entry = servers[WIKI_SERVER_NAME]
+  const server = normalizeWikiServer(workspace, entry)
+  return {
+    configPath: file,
+    server,
+    // Undefined for `latest` and for no version.
+    version: server?.args[1].match(/@(\d.*)$/)?.[1],
+    // A repository can switch updates off, but not on again for a user who did.
+    autoUpdate: Boolean(server) && isUpdateCheckEnabled() && entry.env?.KB_UPDATE_CHECK !== '0',
+  }
 }

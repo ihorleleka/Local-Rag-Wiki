@@ -15,6 +15,13 @@ const {
   resolveDockerCommand,
 } = require("./wiki-manager-contract");
 const manifest = require("./wiki-manager-manifest");
+const {
+  availableUpdate,
+  isUpdateCheckEnabled,
+  refreshRelease,
+  repositoryKey,
+  updateNotice,
+} = require("./update-check");
 
 // The repository is the directory the MCP client starts the server in. The runner
 // ships inside the npm package, so its own location says nothing about the repo.
@@ -1587,7 +1594,9 @@ function invalidRequestIds(message) {
 // instead of a host-level timeout; the next call retries a failed warm-up.
 // When the service disappears later, the same warm-up attaches again.
 // `passThrough` is for a service that was attached before the bridge started: its
-// own initialize reply is forwarded and the bridge sends no resource notices.
+// own initialize reply is forwarded, with only the update notice added, and the
+// bridge sends no resource notices.
+// `updateNotice` leads the instructions and, once a session, ends a tool result.
 function createWarmingHandler(warmUp, writeJson, options = {}) {
   const warmupTimeoutMs = options.warmupTimeoutMs ?? WARMUP_TIMEOUT_MS;
   const passThrough = Boolean(options.passThrough);
@@ -1603,6 +1612,7 @@ function createWarmingHandler(warmUp, writeJson, options = {}) {
   let backendQueue = Promise.resolve();
   const pending = new Map(); // request ID -> its queue entry, until it is answered
   let forwardedInitialize = null; // { id } while a forwarded re-initialize awaits its reply
+  let unsentNotice = options.updateNotice; // until a tool result has carried it
   const subscriptions = new Set();
   const changePollMs = passThrough ? 0 : options.changePollMs ?? CHANGE_POLL_MS;
   let changePoller = null;
@@ -1637,7 +1647,7 @@ function createWarmingHandler(warmUp, writeJson, options = {}) {
           mcpUrl,
           (text) => {
             if (suppressBackendOutput) replayed.push(text);
-            else writeJson(withBridgeCapabilities(text));
+            else writeJson(withUpdateNotice(completeInitializeReply(text)));
           },
           bridgeOptions
         );
@@ -1671,22 +1681,44 @@ function createWarmingHandler(warmUp, writeJson, options = {}) {
     return warmPromise;
   }
 
-  // The service does not know the bridge sends resource notices; the forwarded
-  // initialize reply (matched by id) must still advertise them.
-  function withBridgeCapabilities(text) {
+  // The notice leads the instructions of every handshake.
+  function withNoticeFirst(instructions) {
+    if (!options.updateNotice) return instructions;
+    return instructions ? `${options.updateNotice}\n\n${instructions}` : options.updateNotice;
+  }
+
+  // The service knows neither the bridge's resource notices nor the newer version;
+  // the forwarded initialize reply (matched by id) must still carry what applies.
+  function completeInitializeReply(text) {
     if (!forwardedInitialize) return text;
     try {
       const message = JSON.parse(text);
       if (message?.id !== forwardedInitialize.id || !message.result) return text;
       forwardedInitialize = null;
-      message.result.capabilities = {
-        ...message.result.capabilities,
-        resources: { ...message.result.capabilities?.resources, ...manifest.RESOURCE_CAPABILITIES },
-      };
+      if (!passThrough) {
+        message.result.capabilities = {
+          ...message.result.capabilities,
+          resources: { ...message.result.capabilities?.resources, ...manifest.RESOURCE_CAPABILITIES },
+        };
+      }
+      message.result.instructions = withNoticeFirst(message.result.instructions);
       return JSON.stringify(message);
     } catch {
       return text;
     }
+  }
+
+  // A client may show the model no instructions, so the first successful tool
+  // result says it too, in a block of its own: the others may be parsed as JSON.
+  function withUpdateNotice(text) {
+    if (!unsentNotice) return text;
+    const message = JSON.parse(text);
+    const { result } = message;
+    if (pending.get(message.id)?.request.method !== "tools/call") return text;
+    if (result?.isError || !Array.isArray(result?.content)) return text;
+    result.content.push({ type: "text", text: unsentNotice });
+    unsentNotice = undefined;
+    return JSON.stringify(message);
   }
 
   function warmingMessage(timedOut) {
@@ -1732,7 +1764,7 @@ function createWarmingHandler(warmUp, writeJson, options = {}) {
       protocolVersion: negotiate(request.params?.protocolVersion),
       capabilities: { tools: { listChanged: false }, resources: manifest.RESOURCE_CAPABILITIES },
       serverInfo: manifest.SERVER_INFO,
-      instructions: manifest.INSTRUCTIONS,
+      instructions: withNoticeFirst(manifest.INSTRUCTIONS),
     });
   }
 
@@ -1839,10 +1871,11 @@ function createWarmingHandler(warmUp, writeJson, options = {}) {
     if (request.method === "initialize") {
       clientInitialize = request;
       clientInitialized = false;
+      unsentNotice = options.updateNotice;
       subscriptions.clear();
       // A new handshake discards any earlier backend session state.
       if (backend && phase === "ready") {
-        if (!passThrough) forwardedInitialize = { id: request.id };
+        forwardedInitialize = { id: request.id };
         await forward(request, jsonText);
         forwardedInitialize = null;
       } else {
@@ -1923,6 +1956,16 @@ function warmUpService(options) {
   return withDocker(() => ensureContainer(options));
 }
 
+// The notice comes from what an earlier start learned, so no reply waits for npm.
+// The request made here serves the next one, and the exit on stdin end drops it.
+function checkForUpdate() {
+  if (!isUpdateCheckEnabled(process.env)) return undefined;
+  const currentVersion = COMPATIBILITY.wikiKitVersion;
+  const version = availableUpdate({ currentVersion, key: repositoryKey(ROOT) });
+  refreshRelease(); // never rejects
+  return version ? updateNotice({ currentVersion, version }) : undefined;
+}
+
 async function main() {
   process.on("SIGINT", () => {
     shutdown().catch(() => process.exit(1));
@@ -1951,9 +1994,11 @@ async function main() {
   const attachOnly = process.env.KB_ATTACH_ONLY === "1";
   const warmUp = () => warmUpService({ allowStart: !attachOnly });
   const bridgeOptions = { ownsEndpoint };
+  // Attach-only diagnostics have no agent to tell.
+  const notice = attachOnly ? undefined : checkForUpdate();
   if (!attachOnly && LAZY_INIT) {
     startStdioBridge((writeJson) => {
-      const handler = createWarmingHandler(warmUp, writeJson, { bridgeOptions });
+      const handler = createWarmingHandler(warmUp, writeJson, { bridgeOptions, updateNotice: notice });
       handler.begin();
       return handler;
     });
@@ -1967,7 +2012,9 @@ async function main() {
     return mcpUrl || warmUp();
   };
   startStdioBridge((writeJson) => {
-    const handler = createWarmingHandler(takeAttachedUrl, writeJson, { bridgeOptions, passThrough: true });
+    const handler = createWarmingHandler(takeAttachedUrl, writeJson, {
+      bridgeOptions, passThrough: true, updateNotice: notice,
+    });
     handler.begin();
     return handler;
   });

@@ -412,6 +412,8 @@ async function fakeEnvironment(enginePort) {
     FAKE_DOCKER_URL: `http://127.0.0.1:${enginePort}/`,
     KB_CONTAINER_NAME: "fake-wiki",
     KB_PORT: String(await freePort()),
+    // No runner under test asks npm for a newer version.
+    KB_UPDATE_CHECK: "0",
   });
   return env;
 }

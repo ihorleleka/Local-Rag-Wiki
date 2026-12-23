@@ -20,17 +20,17 @@ settings are in [kb-service](../kb-service/README.md).
   starts.
 
 Existing Codex (`.codex/config.toml`) and OpenCode (`opencode.json`, `opencode.jsonc`)
-entries are updated; missing ones are not created. `install` and `update` print the
-entry to add. APM writes entries for its own targets, without the start timeouts below;
-`update` adds missing Codex and OpenCode ones.
+entries are updated; missing ones are not created. Without APM, `install` and `update`
+print the entry to add. APM writes entries for its own targets, without the start timeouts
+below, and `update` leaves them [to APM](#repositories-installed-through-apm).
 
 In an existing entry only the launch command changes, and missing timeouts (Codex,
 OpenCode) or `type` and `cwd` (VS Code) are added. Environment, approvals, chosen
 timeouts, comments and formatting stay, and no approval or tool permission is ever
 granted. An entry that uses a `url` is left alone; `install` warns and `doctor` fails.
 
-`install` and `update` change everything or nothing. They stop, name the file and leave
-the repository as it was when:
+Without APM, `install` and `update` change everything or nothing. They stop, name the file
+and leave the repository as it was when:
 
 - a config cannot be parsed or is read-only, or a file is locked;
 - the `wiki` skill folder holds a skill of your own: rename its folder;
@@ -48,6 +48,76 @@ running another image (keeping its restart policy), removes the superseded image
 unless it is still in use, and starts the container.
 
 `doctor` passes when at least one client has a current entry.
+
+## Updates
+
+At a session start the runner asks `registry.npmjs.org` for the package
+`@ihorleleka/wiki-kit`, in the background: once in 24 hours per user, and after a failure
+again after an hour at the earliest. The request contains nothing about you or the
+repository. Its answer is used from the next session on, for at most 7 days. Failures are
+silent.
+
+A version is offered when npm tags it `latest`, it is a plain `X.Y.Z`, newer than the
+running one, and npm still named it at least 24 hours after it was published. That leaves
+time for the Docker image to appear and for a bad release to be withdrawn. A version that
+was too young at the last check is therefore checked again as soon as it is old enough.
+
+The agent gets the offer at the start of the server's `instructions` and once more at the
+end of the first successful tool result, with a command for each answer, to be run in the
+repository root:
+
+- yes: `npx -y @ihorleleka/wiki-kit@<new> update .`
+- no: `npx -y @ihorleleka/wiki-kit@<current> dismiss-update . <new>`. This checkout then
+  gets no offer, for this user, until a version higher than `<new>` is out.
+
+`KB_UPDATE_CHECK=0` turns the check and the offer off. They are also off when `CI`,
+`KB_IMAGE` or `KB_ATTACH_ONLY=1` is set. Versions up to 0.8.0 have no check; see the
+[README](../README.md#updates).
+
+### Repositories installed through APM
+
+APM keeps hashes of the files it wrote, so only APM may change them. If `apm.lock.yaml`
+lists `ihorleleka/local-rag-wiki`, which is also so after Agent Bundler, `update .` writes
+no files itself. It runs APM through `npx -y @ihorleleka/agent-bundler@latest apm`:
+
+- with an exact version in `apm.yml`: `install ihorleleka/Local-Rag-Wiki#<version>`;
+- otherwise: `update ihorleleka/Local-Rag-Wiki --yes`. This can bring a version newer than
+  the one you asked for; the output then names the `restart` command for the container.
+
+Afterwards it checks the lock and the client configs. It fails if the lock or all of the
+configs still name an older version; APM may have changed files by then. If only some
+configs do, it warns and names them: change the version there, or remove the entry if you
+do not use that client.
+
+It stops before any change when:
+
+- another APM package brings the wiki in: update that package;
+- an `.agentbundle.yaml` in the repository or a folder above sets the version: change it
+  there and run `agent-bundler apply` in that folder;
+- `apm.yml`, the lock or a client config names a newer version: use that version;
+- a client config cannot be parsed;
+- `apm.lock.yaml` cannot be read, is larger than 4 MB or has merge conflicts: repair it, for example by
+  finishing the merge, or remove it and run `apm install` before you update. Without the
+  lock, `update .` would write APM's files itself;
+- the command is `install`, or `--skip-root` is set.
+
+If APM already installed this version, only the container is replaced.
+
+### Unattended updates
+
+`wiki-kit update --unattended` is for programs that update without asking, such as the
+[DSH bundle](#deepseek-harness-bundle). It takes the repository only from
+`KB_WORKSPACE_ROOT`. Besides the reasons that stop every update, it stops without changes
+when:
+
+- APM installed the wiki, or `apm.lock.yaml` cannot be read;
+- a change would follow a link out of the repository;
+- a file of the `wiki` skill that it would replace or remove differs from every version
+  released since 0.5.0, apart from line endings;
+- the `wiki-manager` entry of a client config is newer than the kit, or names no plain
+  `X.Y.Z` version, for example `latest`;
+- Docker is running, but the image can neither be pulled nor found locally. The image is
+  pulled before any file changes; without a running Docker the files are updated anyway.
 
 ## Runner and container
 
@@ -88,7 +158,9 @@ git data does not point back.
 `KB_*` variables come from the environment of the process that starts the container: the
 `env` of the client's MCP entry, or your shell for `wiki-kit` commands. They are fixed
 when the container is created. After a change in the shell, run `restart .`; after a
-change in an MCP entry, run `stop .` and open a new session.
+change in an MCP entry, run `stop .` and open a new session. `KB_WORKSPACE_ROOT` is an
+exception: only `mcp` and `update --unattended` take the repository from it, the other
+commands use their target argument.
 
 The runner passes the service settings listed in
 [kb-service](../kb-service/README.md#settings) that are marked there. Its own settings:
@@ -104,7 +176,9 @@ The runner passes the service settings listed in
 | `KB_DOCKER_DAEMON_TIMEOUT_MS` | `30000` | how long to wait for the Docker engine |
 | `KB_CHANGE_POLL_MS` | `3000` | how often to look for note changes; `0` disables |
 | `KB_ATTACH_ONLY` | unset | `1` never starts a container |
-| `KB_WORKSPACE_ROOT` | working directory | the repository to serve |
+| `KB_WORKSPACE_ROOT` | working directory | the repository `mcp` serves; `update --unattended` has no default |
+| `KB_UPDATE_CHECK` | `1` | `0` turns off the check for [new versions](#updates) and the updates by DSH |
+| `KB_STATE_DIR` | `~/.wiki-kit` | where the check keeps its data; set it in your own environment, not in an MCP entry |
 
 Codex starts MCP servers with a filtered environment, so set `KB_*` values in the
 entry's `env` (or list them in `env_vars`), not only in the shell.
@@ -324,6 +398,25 @@ and recall pauses for 60 s or until the wiki answers. A prompt that starts with 
 searches without the score and trust rules and waits up to 60 s. Prompt history is not
 captured.
 
+**Updates.** If the entry names an exact version older than the bundle, the bundle runs
+its own version's [`update --unattended`](#unattended-updates) before it mounts the wiki.
+The update runs in the background for at most 10 minutes, once at a time per repository;
+the wiki tools arrive after it. With that prompt or the next one the agent is told to
+report the new version and that there are files to commit. If the update fails, the log has
+a warning, the wiki starts anyway, and DSH tries again only after a restart. If only the
+container step failed or ran out of time, the files are updated: the agent reports the new
+version as usual, and the log says what is missing.
+
+A newer version, `latest` or no version is left alone, and so is a repository whose
+`apm.lock.yaml` cannot be read. In a repository installed through APM the agent gets the
+normal offer instead, once per session, with the bundle's version as the new one and in
+both commands. The runner's own offer is off in DSH; the bundle checks npm by the same
+rules and has the agent mention each newer bundle once.
+
+`KB_UPDATE_CHECK=0` in the entry or in your own environment turns all of this off, and so
+do `CI` and `KB_IMAGE`. Bundles up to 0.8.0 reject an entry that sets `KB_UPDATE_CHECK`
+and turn the wiki off there, so update the bundle first.
+
 When updating DSH libraries, follow the peer ranges of the supported runtime (0.3.0-rc.3
 needs Cordis `~4.2.1` and Schemastery `~3.20.1`), not npm `latest`. The bundle's DSH
 peers are all optional, so `npx` does not download them for other clients; DSH supplies
@@ -335,22 +428,23 @@ Repository layout: `skills/` (APM-installable skills; `apm.yml` at the root also
 declares the `wiki-manager` MCP entry), `runtime/` (the runner, contract and manifest,
 run by `wiki-kit mcp`), `bin/` (installer CLI), `packages/dsh-local-rag-wiki/` (DSH
 bundle), `kb-service/` (container service). Keep `apm.yml` `version` and its `npx` pin
-equal to `package.json`; `npm test` checks it.
+equal to `package.json`; `npm test` checks it. After a change in `skills/wiki/`, add the
+file's new hash to `runtime/released-skill-files.js`; `npm test` prints it.
 
 ```bash
 npm ci
-npm test                      # installer, DSH bridge, HTTP bridge (no Docker)
+npm test                      # update check, installer, DSH bridge, HTTP bridge (no Docker)
 npm run verify:runner         # needs Docker; exercises container lifecycle
 ```
 
 The Python suites are described in [kb-service](../kb-service/README.md#tests).
 
 The `Verify` workflow runs all of these (Python 3.11 and 3.14) with an image built from
-the checkout, and is started by hand. Pushing an `X.Y.Z` or `vX.Y.Z` tag starts two
-release workflows that run side by side:
+the checkout, the tests without DSH also on Node 18, and is started by hand. Pushing an
+`X.Y.Z` or `vX.Y.Z` tag starts two release workflows that run side by side:
 [docker-release.yml](../.github/workflows/docker-release.yml) and
 [npm-publish.yml](../.github/workflows/npm-publish.yml). Each publishes only after the
 Python unit suite passes; the first also tests the built image, the second runs
 `npm test`. npm uses trusted publishing (no stored token; see the workflow header for the
-one-time setup). Client configs pin the npm version, and that version pins the image
-tag, so announce a release only when both are out.
+one-time setup). Client configs pin the npm version, and that version pins the image tag,
+so announce a release only when both are out.

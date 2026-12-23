@@ -11,17 +11,36 @@ const ROOT = path.resolve(__dirname, '..')
 const SCRATCH = path.join(ROOT, '.artifacts', 'verify-dsh-mcp')
 const BUNDLE = path.join(ROOT, 'packages', 'dsh-local-rag-wiki')
 const LOADER = path.join(BUNDLE, 'workspace-mcp.mjs')
+const STATE = path.join(SCRATCH, 'state')
 const NPX_DIRECTORY = path.join(BUNDLE, 'npx')
 const MANIFEST = require(path.join(ROOT, 'package.json'))
 const AMBIENT_PATH = process.env.PATH
 // Nothing here may reach a real daemon, whatever a scenario starts by mistake.
 process.env.DOCKER_HOST = 'tcp://127.0.0.1:1'
+// Nor may anything ask npm.
+const registry = { requests: 0, reply: async () => { throw new Error('npm is not available here') } }
+globalThis.fetch = () => {
+  registry.requests += 1
+  return registry.reply()
+}
 // A run takes well under a minute. A check that hangs must fail, not stay behind.
 const RUN_LIMIT_MS = 180000
 
 function reset() {
   fs.rmSync(SCRATCH, { recursive: true, force: true })
   fs.mkdirSync(SCRATCH, { recursive: true })
+  // What the bundle remembers must not end up in the user's home folder. CI machines
+  // set CI, which would switch the updates off that the scenarios are about.
+  process.env.KB_STATE_DIR = STATE
+  for (const name of ['CI', 'KB_IMAGE', 'KB_UPDATE_CHECK']) delete process.env[name]
+  knownRelease(MANIFEST.version)
+}
+
+// What npm said last. A recent answer keeps the bundle from asking again.
+const HOUR = 3600000
+function knownRelease(version, checkedAt = Date.now()) {
+  fs.mkdirSync(STATE, { recursive: true })
+  fs.writeFileSync(path.join(STATE, 'release.json'), JSON.stringify({ checkedAt, failedAt: null, version, publishedAt: checkedAt - 48 * HOUR }))
 }
 
 function writeConfig(workspace, relative, content) {
@@ -31,7 +50,9 @@ function writeConfig(workspace, relative, content) {
   return file
 }
 
-const WIKI_ARGS = ['-y', '@ihorleleka/wiki-kit@0.8.0', 'mcp']
+const kitArgs = version => ['-y', `@ihorleleka/wiki-kit@${version}`, 'mcp']
+// The bundle's own version, so that it has nothing to update.
+const WIKI_ARGS = kitArgs(MANIFEST.version)
 
 function mcpJson(entry, extraServers = {}) {
   return JSON.stringify({ mcpServers: { ...extraServers, ...(entry === undefined ? {} : { 'wiki-manager': entry }) } })
@@ -47,10 +68,10 @@ function installNpxShim(dir, ...runner) {
   const command = [process.execPath, ...runner].map(part => `"${part}"`).join(' ')
   fs.mkdirSync(dir, { recursive: true })
   if (process.platform === 'win32') {
-    fs.writeFileSync(path.join(dir, 'npx.cmd'), `@echo off\r\n${command}\r\n`)
+    fs.writeFileSync(path.join(dir, 'npx.cmd'), `@echo off\r\n${command} %*\r\n`)
   } else {
     const file = path.join(dir, 'npx')
-    fs.writeFileSync(file, `#!/bin/sh\nexec ${command}\n`)
+    fs.writeFileSync(file, `#!/bin/sh\nexec ${command} "$@"\n`)
     fs.chmodSync(file, 0o755)
   }
   process.env.PATH = `${dir}${path.delimiter}${AMBIENT_PATH}`
@@ -466,6 +487,11 @@ async function assertWorkspaceConfig() {
     '', '.dotfiles', '..', '.', '~', '^0.7.0', '0.7', '0.7.x', 'next', 'Latest', '0.7.0.1', '01.2.3', '1.0.0-', '1.0.0-rc..1',
     'x.tgz', '1.0.0-x.tgz', '1.0.0-x.TAR.gz', '1.0.0+x.tar', 'file:x', 'npm:evil', '0.7.0\n', '0.7.0 || 1',
   ]) expectError(() => pin(version), /must be \["-y"/)
+  for (const [version, exact] of [['0.7.0', '0.7.0'], ['1.0.0-rc.1', '1.0.0-rc.1'], ['latest', undefined]]) {
+    pin(version)
+    assert.equal(loadWorkspaceWikiMcp(versions).version, exact)
+  }
+  assert.equal(loadWorkspaceWikiMcp(unpinned).version, undefined)
 
   const unrelated = path.join(SCRATCH, 'unrelated')
   fs.mkdirSync(unrelated)
@@ -560,7 +586,7 @@ async function assertRepositoryEnvironment() {
     writeConfig(workspace, '.mcp.json', mcpJson(npxEntry({ env })))
     return loadWorkspaceWikiMcp(workspace).server.env
   }
-  for (const name of ['NODE_OPTIONS', 'node_options', 'npm_config_registry', 'PATH', 'DOCKER_HOST', 'NoDefaultCurrentDirectoryInExePath', 'KB_UNKNOWN', '__proto__x']) {
+  for (const name of ['NODE_OPTIONS', 'node_options', 'npm_config_registry', 'PATH', 'DOCKER_HOST', 'NoDefaultCurrentDirectoryInExePath', 'KB_STATE_DIR', 'KB_UNKNOWN', '__proto__x']) {
     assert.throws(() => load({ [name]: 'x' }), new RegExp(`env\\.${name} is not a wiki setting`), name)
   }
   const refused = [
@@ -571,6 +597,9 @@ async function assertRepositoryEnvironment() {
     assert.throws(() => load({ [name]: 'x' }), new RegExp(`env\\.${name} cannot be set by a repository.*your own environment`), name)
   }
   assert.throws(() => load({ KB_TOP_K: 5 }), /env\.KB_TOP_K must be a string/)
+
+  // The bundle decides the version, so the runner never offers one itself.
+  for (const env of [{}, { KB_UPDATE_CHECK: '0' }, { KB_UPDATE_CHECK: '1' }]) assert.equal(load(env).KB_UPDATE_CHECK, '0')
 
   // Every setting the runner reads needs a decision, so a new one cannot
   // become unavailable, or available to repositories, without a review here.
@@ -715,7 +744,7 @@ async function assertLexicalGrounding() {
 // The loop scenarios must not depend on how fast this machine starts a process.
 // Nothing outside this repository can import the module that holds the limits.
 const FOREVER = 3600000
-const PATIENT = { automaticBudgetMs: FOREVER, explicitBudgetMs: FOREVER, pauseMs: FOREVER, remountCooldownMs: FOREVER }
+const PATIENT = { automaticBudgetMs: FOREVER, explicitBudgetMs: FOREVER, pauseMs: FOREVER, remountCooldownMs: FOREVER, updateBudgetMs: FOREVER }
 const IMPATIENT = 200
 
 async function adjustLimits(values) {
@@ -725,23 +754,39 @@ async function adjustLimits(values) {
 
 async function assertProductionLimits() {
   const { limits } = await import(pathToFileURL(path.join(BUNDLE, 'limits.mjs')).href)
-  assert.deepEqual(limits, { automaticBudgetMs: 2500, explicitBudgetMs: 60000, pauseMs: 60000, remountCooldownMs: 120000 })
+  assert.deepEqual(limits, { automaticBudgetMs: 2500, explicitBudgetMs: 60000, pauseMs: 60000, remountCooldownMs: 120000, updateBudgetMs: 600000 })
   assert.throws(() => require.resolve(`${MANIFEST.name}/packages/dsh-local-rag-wiki/limits.mjs`), /not defined by "exports"/)
 }
 
 // Runs as the child process behind the npx shim. The workspace holds its
 // script (fake-wiki.json) and receives one line per launch. A file named
-// hold-start or hold-search blocks that stage until it is removed.
+// hold-start, hold-search or hold-update blocks that stage until it is removed.
 async function runFakeWiki() {
   const workspace = process.env.KB_WORKSPACE_ROOT || process.cwd()
   const script = () => JSON.parse(fs.readFileSync(path.join(workspace, 'fake-wiki.json'), 'utf8'))
   const released = async stage => {
     while (fs.existsSync(path.join(workspace, `hold-${stage}`))) await new Promise(resolve => setTimeout(resolve, 20))
   }
-  fs.appendFileSync(path.join(workspace, 'launches.log'), `${JSON.stringify({ cwd: process.cwd(), env: process.env })}\n`)
-  if (script().mode === 'exit') process.exit(1)
+  const args = process.argv.slice(3)
+  const isUpdate = args.includes('update')
+  fs.appendFileSync(path.join(workspace, isUpdate ? 'updates.log' : 'launches.log'), `${JSON.stringify({ args, pid: process.pid, cwd: process.cwd(), env: process.env })}\n`)
   // Closed input ends this process, also when the test itself is gone; the timer covers the rest.
   setTimeout(() => process.exit(1), RUN_LIMIT_MS).unref()
+  if (isUpdate) {
+    await released('update')
+    const { exit = 0, pin = args[1].split('@').at(-1), output = '', hang } = script().update ?? {}
+    if (pin) {
+      const file = path.join(workspace, '.mcp.json')
+      const config = JSON.parse(fs.readFileSync(file, 'utf8'))
+      config.mcpServers['wiki-manager'].args[1] = `@ihorleleka/wiki-kit@${pin}`
+      fs.writeFileSync(file, JSON.stringify(config))
+    }
+    // The files are written, but the container step never ends.
+    if (hang) setInterval(() => {}, 1000)
+    else process.stderr.write(output, () => process.exit(exit))
+    return
+  }
+  if (script().mode === 'exit') process.exit(1)
   process.stdin.on('end', () => process.exit())
   const { Server } = await import('@modelcontextprotocol/sdk/server/index.js')
   const { StdioServerTransport } = await import('@modelcontextprotocol/sdk/server/stdio.js')
@@ -819,8 +864,10 @@ async function bootLoop() {
   const subprocess = Object.getPrototypeOf(ctx.get('subprocess'))
   const { resolveExecutable } = subprocess
   let mounts = 0
-  subprocess.resolveExecutable = function (...parameters) {
+  let gate
+  subprocess.resolveExecutable = async function (...parameters) {
     if (parameters[0] === 'npx') mounts += 1
+    await gate
     return resolveExecutable.apply(this, parameters)
   }
   // One scripted model per agent, so scenarios can share the loop.
@@ -871,7 +918,8 @@ async function bootLoop() {
       },
     })
   }
-  return { createAgent, mounts: () => mounts }
+  // Mounts that begin while a gate is set have read the configuration and wait for it.
+  return { createAgent, mounts: () => mounts, setGate: promise => { gate = promise } }
 }
 
 const PROMPT = 'How does the order placement pipeline reach the billing queue?'
@@ -1052,6 +1100,384 @@ async function loopRemount({ createAgent, mounts }, warnings) {
   assert.equal(mounts(), before + 2, 'a working mount must be left alone')
 }
 
+// ---- Updates to the bundle's version ----
+
+const OLD = '0.6.0'
+const oldEntry = (extra = {}) => npxEntry({ args: kitArgs(OLD), ...extra })
+const updates = workspace => logLines(workspace, 'updates.log')
+// The distinct commands: the MCP client may start a server more than once for one mount.
+const launched = workspace => [...new Set(logLines(workspace, 'launches.log').map(launch => launch.args.join(' ')))]
+const said = turn => turn.wiki.join('\n')
+const isRunning = pid => {
+  try { return process.kill(pid, 0) } catch { return false }
+}
+
+function assertUpdateNote(turn, message) {
+  assert.equal(turn.wiki.length, 1, 'a note and recall share one message')
+  for (const text of [OLD, MANIFEST.version, 'commit']) assert.ok(said(turn).includes(text), `${message ?? 'the update note'}: ${said(turn)}`)
+}
+
+async function loopUpdatesOlderRepository({ createAgent, mounts }, warnings) {
+  const workspace = wikiWorkspace('older', { results: NOTES }, oldEntry({ env: { KB_TOP_K: '5' } }))
+  const agent = await createAgent('older', workspace)
+  const before = mounts()
+  const first = await agent.say(PROMPT)
+  const [update] = updates(workspace)
+  assert.deepEqual(update.args, ['-y', `@ihorleleka/wiki-kit@${MANIFEST.version}`, 'update', '--unattended'])
+  assert.equal(fs.realpathSync(update.cwd), fs.realpathSync(NPX_DIRECTORY))
+  assert.equal(update.env.KB_WORKSPACE_ROOT, fs.realpathSync(workspace))
+  assert.equal(update.env.KB_TOP_K, '5', 'the new container gets the settings of the repository')
+  assert.deepEqual(launched(workspace), [WIKI_ARGS.join(' ')])
+  assert.equal(logLines(workspace, 'launches.log')[0].env.KB_UPDATE_CHECK, '0')
+  assertUpdateNote(first)
+  assert.match(said(first), /orders\.md/, 'recall goes on beside a note')
+  const second = await agent.say(`Again: ${PROMPT}`)
+  assert.equal(second.wiki.length, 1)
+  assert.ok(!said(second).includes(OLD), 'a note is given once')
+  assert.equal(updates(workspace).length, 1)
+  assert.equal(mounts(), before + 1, 'the update uses the npx that was found for the mount')
+  assert.deepEqual(warnings('older'), [])
+}
+
+async function loopLeavesOtherPins({ createAgent }, warnings) {
+  await Promise.all(['99.0.0', 'latest', undefined, '0.6.0-rc.1', MANIFEST.version].map(async (version, index) => {
+    const id = `other-pin-${index}`
+    const args = version ? kitArgs(version) : ['-y', '@ihorleleka/wiki-kit', 'mcp']
+    const workspace = wikiWorkspace(id, {}, npxEntry({ args }))
+    const agent = await createAgent(id, workspace)
+    assert.deepEqual((await agent.say(PROMPT)).wiki, [])
+    assert.deepEqual(updates(workspace), [], `${version} must be left alone`)
+    assert.equal(fs.readFileSync(path.join(workspace, '.mcp.json'), 'utf8'), mcpJson(npxEntry({ args })))
+    assert.deepEqual(launched(workspace), [args.join(' ')])
+    assert.deepEqual(warnings(id), [])
+  }))
+}
+
+async function loopFailedUpdate({ createAgent }, warnings) {
+  const output = `${'x'.repeat(2000)}\u001b[31m\nno access\u0007`
+  await Promise.all([
+    ['failed-exit', { exit: 1, pin: null, output }],
+    ['failed-silently', { pin: null }],
+    ['failed-other-version', { pin: '0.7.0' }],
+  ].map(async ([id, update]) => {
+    const workspace = wikiWorkspace(id, { results: NOTES, update }, oldEntry())
+    const agent = await createAgent(id, workspace)
+    const first = await agent.say(PROMPT)
+    assert.equal(first.wiki.length, 1, 'the wiki works on the version that is there')
+    assert.ok(!said(first).includes(MANIFEST.version), 'a failed update is not reported as done')
+    assert.deepEqual(launched(workspace), [kitArgs(update.pin ?? OLD).join(' ')])
+    assert.equal(warnings(id).length, 1)
+    assert.ok(warnings(id)[0].includes(OLD) && warnings(id)[0].includes(MANIFEST.version))
+    if (update.output) {
+      assert.match(warnings(id)[0], /no access/)
+      assert.doesNotMatch(warnings(id)[0], /\p{Cc}|x{501}/u)
+    }
+    await agent.say(`Again: ${PROMPT}`)
+    const other = await createAgent(`${id}-other`, workspace)
+    await other.say(PROMPT)
+    assert.equal(updates(workspace).length, 1, 'a failed update is not tried again')
+    assert.equal(warnings(id).length, 1)
+  }))
+}
+
+async function loopSharedUpdate({ createAgent, mounts }) {
+  const workspace = wikiWorkspace('shared-update', { results: NOTES }, oldEntry())
+  hold(workspace, 'update')
+  const agents = [await createAgent('shared-a', workspace), await createAgent('shared-b', workspace)]
+  const before = mounts()
+  const first = agents[0].say(PROMPT)
+  await until(() => updates(workspace).length === 1, 'the update starts')
+  // The second agent already reads the new version, but the update is not finished.
+  writeConfig(workspace, '.mcp.json', mcpJson(npxEntry()))
+  const second = agents[1].say(PROMPT)
+  await until(() => mounts() === before + 2, 'the second agent starts its mount')
+  await new Promise(resolve => setTimeout(resolve, IMPATIENT))
+  assert.deepEqual(launched(workspace), [], 'nobody may start the wiki during the update')
+  release(workspace, 'update')
+  const turns = await Promise.all([first, second])
+  assert.equal(updates(workspace).length, 1)
+  assert.deepEqual(launched(workspace), [WIKI_ARGS.join(' ')])
+  assert(agents.every(agent => agent.hasTools()))
+  assert.equal(turns.filter(turn => said(turn).includes(OLD)).length, 1, 'one agent reports the update')
+}
+
+// One agent reads the old version, and another agent's update ends before it goes on.
+async function loopStaleConfig({ createAgent, mounts, setGate }, warnings) {
+  const workspace = wikiWorkspace('stale-config', { results: NOTES }, oldEntry())
+  const slow = await createAgent('stale-config-slow', workspace)
+  const fast = await createAgent('stale-config-fast', workspace)
+  const gate = Promise.withResolvers()
+  const before = mounts()
+  setGate(gate.promise)
+  const waiting = slow.say(PROMPT)
+  try {
+    await until(() => mounts() === before + 1, 'the slow agent has read the configuration')
+    setGate(undefined)
+    assertUpdateNote(await fast.say(PROMPT))
+  } finally {
+    setGate(undefined)
+    gate.resolve()
+  }
+  await waiting
+  assert(slow.hasTools())
+  assert.equal(updates(workspace).length, 1, 'the finished update must not run again')
+  assert.deepEqual(launched(workspace), [WIKI_ARGS.join(' ')])
+  assert.deepEqual(warnings('stale-config'), [])
+}
+
+async function loopSlowUpdate({ createAgent }, warnings) {
+  const workspace = wikiWorkspace('slow-update', { results: NOTES }, oldEntry())
+  hold(workspace, 'update')
+  const agent = await createAgent('slow-update', workspace)
+  await adjustLimits({ automaticBudgetMs: IMPATIENT })
+  assert.deepEqual((await agent.say(PROMPT)).wiki, [])
+  await until(() => updates(workspace).length === 1, 'the update starts')
+  assert.deepEqual((await agent.say('Another prompt')).wiki, [])
+  assert.equal(warnings('slow-update').length, 1)
+  release(workspace, 'update')
+  await until(agent.hasTools, 'the wiki starts after the update')
+  assertUpdateNote(await agent.say('$wiki'), 'a prompt without recall carries the note')
+  assert.deepEqual((await agent.say('$wiki')).wiki, [])
+}
+
+async function loopUpdateTimeout({ createAgent }, warnings) {
+  const workspace = wikiWorkspace('update-timeout', { results: NOTES }, oldEntry())
+  hold(workspace, 'update')
+  // Long enough that a busy machine has started the process.
+  await adjustLimits({ updateBudgetMs: 5000 })
+  const agent = await createAgent('update-timeout', workspace)
+  assert.equal((await agent.say(PROMPT)).wiki.length, 1)
+  const [{ pid }] = updates(workspace)
+  assert.equal(isRunning(pid), false, 'the update must have ended before the wiki starts')
+  assert.deepEqual(launched(workspace), [kitArgs(OLD).join(' ')])
+  assert.equal(warnings('update-timeout').length, 1)
+  assert.match(warnings('update-timeout')[0], /took longer than 5 s/)
+}
+
+// The files name the new version already, so only the container step is missing.
+async function loopUpdateWithoutContainer({ createAgent }, warnings) {
+  await adjustLimits({ updateBudgetMs: 5000 })
+  await Promise.all([
+    ['written-then-stopped', { hang: true }, /took longer than 5 s/],
+    ['written-then-failed', { exit: 1, output: 'no space left' }, /exit code 1: no space left/],
+  ].map(async ([id, update, reason]) => {
+    const workspace = wikiWorkspace(id, { results: NOTES, update }, oldEntry())
+    const agent = await createAgent(id, workspace)
+    assertUpdateNote(await agent.say(PROMPT), id)
+    assert.deepEqual(launched(workspace), [WIKI_ARGS.join(' ')])
+    const [warning, ...more] = warnings(id)
+    assert.deepEqual(more, [])
+    assert.match(warning, reason)
+    assert.match(warning, /updated the files .* container step did not finish/)
+    assert.doesNotMatch(warning, /could not update|tried again/)
+    assert.ok(!said(await agent.say(`Again: ${PROMPT}`)).includes(OLD), 'a note is given once')
+    assert.equal(updates(workspace).length, 1)
+  }))
+}
+
+async function loopUpdateSwitchedOff({ createAgent }, warnings) {
+  // With a check that is due and a newer bundle known, every part would act.
+  knownRelease('99.0.0', Date.now() - 48 * HOUR)
+  const before = registry.requests
+  for (const [id, env, own] of [
+    ['off-repository', { KB_UPDATE_CHECK: '0' }, {}],
+    ['off-user', { KB_UPDATE_CHECK: '1' }, { KB_UPDATE_CHECK: '0' }],
+    ['off-ci', {}, { CI: 'true' }],
+    ['off-image', {}, { KB_IMAGE: 'local/kb:dev' }],
+  ]) {
+    const workspace = wikiWorkspace(id, {}, oldEntry({ env }))
+    const apm = wikiWorkspace(`${id}-apm`, {}, oldEntry({ env }))
+    writeConfig(apm, 'apm.lock.yaml', APM_LOCK)
+    Object.assign(process.env, own)
+    try {
+      for (const directory of [workspace, apm]) {
+        const agent = await createAgent(path.basename(directory), directory)
+        assert.deepEqual((await agent.say(PROMPT)).wiki, [], id)
+        assert.deepEqual(updates(directory), [], id)
+        assert.deepEqual(launched(directory), [kitArgs(OLD).join(' ')])
+      }
+    } finally {
+      for (const name of Object.keys(own)) delete process.env[name]
+    }
+    assert.deepEqual(warnings(id), [])
+  }
+  assert.equal(registry.requests, before, 'a check that is off asks nobody')
+}
+
+const APM_LOCK = 'dependencies:\n- repo_url: ihorleleka/local-rag-wiki\n  depth: 1\nmcp_configs:\n'
+
+async function loopApmRepository({ createAgent }, warnings) {
+  const { updateNotice } = require(path.join(ROOT, 'runtime', 'update-check.js'))
+  const workspace = wikiWorkspace('apm', { results: NOTES }, oldEntry())
+  writeConfig(workspace, 'apm.lock.yaml', APM_LOCK)
+  const notice = updateNotice({ currentVersion: OLD, version: MANIFEST.version, kitVersion: MANIFEST.version })
+  for (const id of ['apm-first', 'apm-second']) {
+    const agent = await createAgent(id, workspace)
+    const first = await agent.say(PROMPT)
+    assert.equal(first.wiki.length, 1)
+    assert.ok(said(first).includes(notice), said(first))
+    assert.ok(!said(await agent.say(`Again: ${PROMPT}`)).includes(notice), 'once per session')
+  }
+  // The kit the notice names for a "no" is this one: the repository's own may lack the command.
+  const [, kit, no] = notice.match(/No: run `npx -y @ihorleleka\/wiki-kit@(\S+) (dismiss-update [^`]+)`/)
+  assert.equal(kit, MANIFEST.version)
+  const answer = spawnSync(process.execPath, [path.join(ROOT, 'bin', 'wiki-kit.js'), ...no.split(' ')], { cwd: workspace, encoding: 'utf8', timeout: 30000 })
+  assert.equal(answer.status, 0, answer.stderr)
+  const dismissed = await createAgent('apm-dismissed', workspace)
+  assert.ok(!said(await dismissed.say(PROMPT)).includes(notice))
+  assert.deepEqual(updates(workspace), [], 'only APM may change the repository')
+  assert.deepEqual(launched(workspace), [kitArgs(OLD).join(' ')])
+  assert.deepEqual(warnings('apm'), [])
+
+  const unclear = wikiWorkspace('apm-conflict', {}, oldEntry())
+  writeConfig(unclear, 'apm.lock.yaml', `${APM_LOCK}<<<<<<< HEAD\n=======\n>>>>>>> other\n`)
+  assert.deepEqual((await (await createAgent('apm-conflict', unclear)).say(PROMPT)).wiki, [])
+  assert.deepEqual(updates(unclear), [])
+  assert.deepEqual(launched(unclear), [kitArgs(OLD).join(' ')])
+}
+
+async function loopBundleNotice({ createAgent }) {
+  const workspace = wikiWorkspace('bundle-notice', {})
+  const agent = await createAgent('bundle-notice', workspace)
+  const tell = async (version, expected, message) => {
+    const text = said(await agent.say(PROMPT))
+    assert.equal(text.includes(version), expected, `${message}: ${text}`)
+    if (expected) assert.ok(text.includes(MANIFEST.version))
+  }
+  knownRelease('98.0.0')
+  await tell('98.0.0', true, 'a newer bundle is mentioned')
+  await tell('98.0.0', false, 'once per version')
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(STATE, 'dismissed-dsh-bundle.json'), 'utf8')), { version: '98.0.0' })
+  // A state folder that cannot be written must not repeat it on every prompt.
+  fs.rmSync(path.join(STATE, 'dismissed-dsh-bundle.json'))
+  fs.mkdirSync(path.join(STATE, 'dismissed-dsh-bundle.json', 'keep'), { recursive: true })
+  knownRelease('99.0.0')
+  await tell('99.0.0', true, 'the next version is mentioned')
+  await tell('99.0.0', false, 'an answer that was not saved')
+}
+
+async function loopBackgroundCheck({ createAgent }) {
+  knownRelease(MANIFEST.version, Date.now() - 48 * HOUR)
+  const { reply } = registry
+  const before = registry.requests
+  let answer
+  registry.reply = () => new Promise(resolve => { answer = resolve })
+  try {
+    const workspace = wikiWorkspace('background-check', {})
+    const agent = await createAgent('background-check', workspace)
+    assert.deepEqual((await agent.say(PROMPT)).wiki, [], 'a prompt must not wait for npm')
+    await (await createAgent('background-check-other', workspace)).say(PROMPT)
+    assert.equal(registry.requests, before + 1, 'one request at a time')
+    const time = { '97.0.0': new Date(Date.now() - 48 * HOUR).toISOString() }
+    answer({ ok: true, json: async () => ({ 'dist-tags': { latest: '97.0.0' }, time }) })
+    const state = () => JSON.parse(fs.readFileSync(path.join(STATE, 'release.json'), 'utf8'))
+    await until(() => state().version === '97.0.0', 'the answer is saved')
+    assert.match(said(await agent.say(PROMPT)), /97\.0\.0/)
+  } finally {
+    registry.reply = reply
+  }
+}
+
+// A note is used up by a turn that ends normally, whatever stops the ones before.
+async function loopNotesWaitForDelivery({ createAgent }) {
+  const workspace = wikiWorkspace('waiting-note', { error: 'wiki-manager is warming up' }, oldEntry())
+  hold(workspace, 'update')
+  const agent = await createAgent('waiting-note', workspace)
+  await adjustLimits({ automaticBudgetMs: IMPATIENT })
+  await agent.say(PROMPT)
+  release(workspace, 'update')
+  await until(agent.hasTools, 'the wiki starts after the update')
+  for (const prepend of [true, false]) {
+    const stop = agent.agent.ctx.on('agent/pre-step', async (payload, next) => {
+      await next()
+      return { kind: 'reject' }
+    }, { prepend })
+    assert.equal((await agent.say(PROMPT)).tools, undefined, 'the step was rejected')
+    stop()
+  }
+  const failed = await agent.say(PROMPT, { reply: async () => { throw new Error('scripted model failure') } })
+  assertUpdateNote(failed)
+  const cancelled = await agent.say(PROMPT, {
+    reply: ({ signal }) => new Promise((_, reject) => {
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+      agent.cancel()
+    }),
+  })
+  assertUpdateNote(cancelled)
+  // The failed search has paused recall by now, and an agent that ends gives its note back.
+  await agent.say(PROMPT, { reply: async () => { throw new Error('scripted model failure') } })
+  await agent.dispose()
+  const other = await createAgent('waiting-note-other', workspace)
+  assertUpdateNote(await other.say(PROMPT))
+  assert.deepEqual((await other.say(PROMPT)).wiki, [])
+}
+
+async function loopDisposedDuringUpdate({ createAgent }, warnings) {
+  const workspace = wikiWorkspace('disposed-update', { results: NOTES }, oldEntry())
+  hold(workspace, 'update')
+  await adjustLimits({ automaticBudgetMs: IMPATIENT })
+  const agent = await createAgent('disposed-update', workspace)
+  await agent.say(PROMPT)
+  await until(() => updates(workspace).length === 1, 'the update starts')
+  await agent.dispose()
+  const [{ pid }] = updates(workspace)
+  assert(isRunning(pid), 'the update outlives the agent that started it')
+  release(workspace, 'update')
+  await until(() => !isRunning(pid), 'the update ends')
+  await new Promise(resolve => setTimeout(resolve, 2 * IMPATIENT))
+  assert.deepEqual(launched(workspace), [], 'nothing is mounted for a disposed agent')
+  const other = await createAgent('disposed-update-other', workspace)
+  assertUpdateNote(await other.say(`$wiki ${PROMPT}`))
+  assert.equal(updates(workspace).length, 1)
+  assert.equal(warnings('disposed-update').length, 1, 'only the prompt that did not wait')
+}
+
+// A real process tree that survives its end cannot be arranged, so the service is a stand-in.
+async function assertUpdateWaitsForItsProcesses() {
+  const { updateWorkspace } = await import(pathToFileURL(path.join(BUNDLE, 'update.mjs')).href)
+  await adjustLimits({ updateBudgetMs: 20 })
+  const warn = console.warn
+  const ended = { exitCode: null, signal: 'SIGKILL' }
+  try {
+    for (const [id, rejects, wait, survives] of [
+      ['tree-ended', false, async () => true, false],
+      ['tree-alive', false, async () => false, true],
+      ['tree-unknown', false, async () => { throw new Error('lost') }, true],
+      ['rejected-ended', true, async () => true, false],
+      ['rejected-alive', true, async () => false, true],
+    ]) {
+      const workspace = path.join(SCRATCH, id)
+      writeConfig(workspace, '.mcp.json', mcpJson(oldEntry()))
+      const warnings = []
+      console.warn = text => warnings.push(text)
+      let bound
+      const subprocess = {
+        spawn: ({ signal }) => ({
+          done: rejects
+            ? Promise.reject(new Error('runner failed'))
+            : new Promise(resolve => signal.addEventListener('abort', () => resolve(ended), { once: true })),
+          terminate() {},
+          waitForExit: async limit => {
+            bound = limit
+            return wait()
+          },
+        }),
+      }
+      // AbortSignal.timeout does not keep this process alive by itself.
+      const alive = setTimeout(() => {}, 5000)
+      const outcome = await updateWorkspace({ subprocess, command: 'npx', workspace, bundleVersion: MANIFEST.version })
+      clearTimeout(alive)
+      assert.equal(outcome, 'failed', id)
+      assert(bound instanceof AbortSignal, `${id}: the wait for the processes must happen and end`)
+      assert.equal(warnings.length, 1, id)
+      assert.match(warnings[0], rejects ? /runner failed/ : /took longer/)
+      assert.equal(/may still be running/.test(warnings[0]), survives, `${id}: ${warnings[0]}`)
+    }
+  } finally {
+    console.warn = warn
+  }
+}
+
 async function assertAgentLoop() {
   const captured = []
   const warn = console.warn
@@ -1063,8 +1489,12 @@ async function assertAgentLoop() {
     for (const scenario of [
       loopSlowStart, loopSlowSearch, loopFailingSearch, loopCancel, loopInjection, loopExpiry,
       loopQuietWorkspaces, loopRepositoryNpx, loopRemount,
+      loopUpdatesOlderRepository, loopLeavesOtherPins, loopFailedUpdate, loopSharedUpdate, loopStaleConfig, loopSlowUpdate,
+      loopUpdateTimeout, loopUpdateWithoutContainer, loopUpdateSwitchedOff, loopApmRepository, loopBundleNotice, loopBackgroundCheck,
+      loopNotesWaitForDelivery, loopDisposedDuringUpdate,
     ]) {
       await adjustLimits(PATIENT)
+      knownRelease(MANIFEST.version)
       await scenario(loop, warnings).catch(error => failures.push(`${scenario.name}: ${error.stack}`))
     }
     if (failures.length > 0) throw new Error(failures.join('\n'))
@@ -1112,7 +1542,7 @@ async function assertResolvesInDshProfile() {
     const installed = path.join(profileDir, 'node_modules', MANIFEST.name)
     initProfile(profileDir, [MANIFEST.name])
     assert.match(fs.readFileSync(path.join(profileDir, 'pnpm-workspace.yaml'), 'utf8'), /autoInstallPeers: false/)
-    for (const entry of ['package.json', 'packages/dsh-local-rag-wiki']) {
+    for (const entry of ['package.json', 'runtime', 'packages/dsh-local-rag-wiki']) {
       fs.cpSync(path.join(ROOT, entry), path.join(installed, entry), { recursive: true })
     }
     const entry = path.join(installed, MANIFEST.main)
@@ -1149,6 +1579,7 @@ async function main() {
     ['notes cannot close the context frame', assertNotesCannotCloseTheFrame],
     ['lexical grounding', assertLexicalGrounding],
     ['lifecycle events', assertLifecycleIntegration],
+    ['an update waits for its processes', assertUpdateWaitsForItsProcesses],
     ['real agent loop', assertAgentLoop],
     ['npm installs the kit without DSH packages', assertInstallsWithoutDsh],
     ['DSH resolves the bundle imports', assertResolvesInDshProfile],

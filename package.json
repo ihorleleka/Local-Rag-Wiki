@@ -1,6 +1,6 @@
 {
   "name": "@ihorleleka/wiki-kit",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "description": "MCP server, skill and installer that give coding agents a governed per-repository Markdown wiki with semantic retrieval.",
   "repository": {
     "type": "git",
@@ -23,10 +23,11 @@
   },
   "scripts": {
     "test": "npm run verify",
-    "verify": "node scripts/verify.js && node scripts/verify-dsh-mcp.js && node scripts/verify-http-bridge.js",
+    "verify": "node scripts/verify-update-check.js && node scripts/verify.js && node scripts/verify-dsh-mcp.js && node scripts/verify-http-bridge.js",
     "verify:http-bridge": "node scripts/verify-http-bridge.js",
     "verify:dsh-mcp": "node scripts/verify-dsh-mcp.js",
-    "verify:runner": "node scripts/verify-runner.js"
+    "verify:runner": "node scripts/verify-runner.js",
+    "verify:update-check": "node scripts/verify-update-check.js"
   },
   "files": [
     "bin/",

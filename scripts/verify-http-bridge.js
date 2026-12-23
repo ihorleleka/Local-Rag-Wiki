@@ -5,6 +5,7 @@
 // Run: node scripts/verify-http-bridge.js [part of a test name]
 const assert = require("node:assert/strict");
 const http = require("node:http");
+const os = require("node:os");
 const { performance } = require("node:perf_hooks");
 const {
   createMcpMessageHandler,
@@ -320,7 +321,7 @@ const manifestModule = require("../runtime/wiki-manager-manifest.js");
 const { createWarmingHandler } = require("../runtime/run-wiki-manager.mcp.js");
 
 // `respond(message, res)` returning true replaces the default answer of the service.
-async function withWarming(test, { warmupTimeoutMs = 2000, timeoutMs = 500, respond, health = () => "ok" } = {}) {
+async function withWarming(test, { warmupTimeoutMs = 2000, timeoutMs = 500, respond, health = () => "ok", ...handlerOptions } = {}) {
   const requests = [];
   const output = [];
   const changeQueue = []; // responses for GET /changes; an empty queue answers "nothing new"
@@ -358,7 +359,7 @@ async function withWarming(test, { warmupTimeoutMs = 2000, timeoutMs = 500, resp
     });
   };
   const handler = createWarmingHandler(warmUp, text => output.push(JSON.parse(text)), {
-    warmupTimeoutMs, bridgeOptions: { timeoutMs }, changePollMs: 10,
+    warmupTimeoutMs, bridgeOptions: { timeoutMs }, changePollMs: 10, ...handlerOptions,
   });
   const until = eventually;
   try {
@@ -370,6 +371,262 @@ async function withWarming(test, { warmupTimeoutMs = 2000, timeoutMs = 500, resp
   }
 }
 const toolCall = (id, name = "wiki_tree", args = {}) => ({ ...rpc(id, "tools/call"), params: { name, arguments: args } });
+
+// --- Update notice: the first instructions and one tool result name the newer version ---
+// Answers every tool call with one text block; `results` holds the replies for named calls.
+const toolResults = (results = {}) => (message, res) => {
+  if (message.method !== "tools/call") return false;
+  const body = results[message.id] ?? { result: { content: [{ type: "text", text: '{"a":1}' }] } };
+  res.writeHead(200, { "content-type": "application/json" });
+  res.end(JSON.stringify({ jsonrpc: "2.0", id: message.id, ...body }));
+  return true;
+};
+const textBlock = text => ({ type: "text", text });
+async function attach({ handler, send, gate, until, output }) {
+  handler.begin();
+  await send(initialize);
+  gate.resolve();
+  await until(() => handler.getPhase() === "ready");
+  output.length = 0;
+}
+// Sends the calls one after another and returns their replies.
+async function call({ send, until, output }, ...messages) {
+  output.length = 0;
+  for (const message of messages) await send(message);
+  await until(() => output.length === messages.length);
+  return [...output];
+}
+
+test("update notice: leads the instructions", async () => {
+  for (const [options, expected] of [
+    [{ updateNotice: "N" }, `N\n\n${manifestModule.INSTRUCTIONS}`],
+    [{}, manifestModule.INSTRUCTIONS],
+  ]) {
+    await withWarming(async ({ handler, output, send }) => {
+      handler.begin();
+      await send(initialize);
+      assert.equal(output[0].result.instructions, expected);
+    }, options);
+  }
+});
+
+test("update notice: ends the first successful tool result only", async () => {
+  await withWarming(async bridge => {
+    await attach(bridge);
+    const [first, second] = await call(bridge, toolCall("first"), toolCall("second"));
+    assert.deepEqual(first.result.content, [textBlock('{"a":1}'), textBlock("N")]);
+    assert.deepEqual(second.result.content, [textBlock('{"a":1}')]);
+  }, { updateNotice: "N", respond: toolResults() });
+});
+
+test("update notice: skips errors", async () => {
+  const failed = { content: [textBlock("no such note")], isError: true };
+  const respond = toolResults({ tool: { result: failed }, protocol: { error: { code: -32602, message: "bad" } } });
+  await withWarming(async bridge => {
+    await attach(bridge);
+    const [tool, protocol, next] = await call(bridge, toolCall("tool"), toolCall("protocol"), toolCall("next"));
+    assert.deepEqual(tool.result, failed);
+    assert.equal(protocol.error.message, "bad");
+    assert.deepEqual(next.result.content, [textBlock('{"a":1}'), textBlock("N")]);
+  }, { updateNotice: "N", respond });
+});
+
+test("update notice: a cancelled call does not use it up", async () => {
+  let held;
+  const respond = (message, res) => {
+    if (message.method === "notifications/cancelled") {
+      held(); // the answer to the cancelled call arrives after all
+      res.writeHead(202);
+      res.end();
+      return true;
+    }
+    if (message.id !== "slow") return toolResults()(message, res);
+    held = () => toolResults()(message, res);
+    return true;
+  };
+  await withWarming(async bridge => {
+    const { send, requests, until, output } = bridge;
+    await attach(bridge);
+    const slow = send(toolCall("slow"));
+    await until(() => requests.some(request => request.id === "slow"));
+    await send({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: "slow" } });
+    await slow;
+    await bridge.handler.idle();
+    assert.deepEqual(output, []);
+    const [next] = await call(bridge, toolCall("next"));
+    assert.deepEqual(next.result.content, [textBlock('{"a":1}'), textBlock("N")]);
+  }, { updateNotice: "N", respond });
+});
+
+test("update notice: other replies are untouched", async () => {
+  const replies = async options => {
+    let collected;
+    // A list or a resource with a `content` array of its own is still not a tool result.
+    const respond = (message, res) => {
+      if (!["tools/list", "resources/read"].includes(message.method)) return false;
+      reply(res, message, { content: [textBlock(message.method)] });
+      return true;
+    };
+    await withWarming(async bridge => {
+      await attach(bridge);
+      collected = await call(bridge, rpc("list", "tools/list"), rpc("read", "resources/read"));
+    }, { respond, ...options });
+    return collected;
+  };
+  assert.deepEqual(await replies({ updateNotice: "N" }), await replies({}));
+});
+
+test("update notice: a service that was attached first keeps its own initialize reply beside it", async () => {
+  for (const [updateNotice, instructions] of [["N", "N\n\nS"], [undefined, "S"]]) {
+    const own = { protocolVersion: "2025-03-26", capabilities: { tools: {} }, instructions: "S" };
+    const respond = (message, res) => {
+      if (message.method !== "initialize") return toolResults()(message, res);
+      reply(res, message, own);
+      return true;
+    };
+    await withWarming(async bridge => {
+      const { handler, send, gate, until, output } = bridge;
+      handler.begin();
+      await until(() => gate.resolve);
+      gate.resolve();
+      await until(() => handler.getPhase() === "ready");
+      await send(initialize);
+      await until(() => output.length === 1);
+      assert.deepEqual(output[0].result, { ...own, instructions }, "no capability of the bridge is added");
+      const [first] = await call(bridge, toolCall("first"));
+      assert.deepEqual(first.result.content, [textBlock('{"a":1}'), ...(updateNotice ? [textBlock("N")] : [])]);
+    }, { updateNotice, passThrough: true, respond });
+  }
+});
+
+test("update notice: every forwarded handshake carries it", async () => {
+  for (const [instructions, updateNotice, expected] of [
+    [undefined, "N", "N"],
+    ["S", "N", "N\n\nS"],
+    ["S", undefined, "S"],
+  ]) {
+    const respond = (message, res) => {
+      if (message.method !== "initialize") return false;
+      reply(res, message, { protocolVersion: "2025-03-26", capabilities: {}, instructions });
+      return true;
+    };
+    await withWarming(async ({ handler, send, gate, until, output }) => {
+      handler.begin(); // the container is already running when the client arrives
+      await until(() => gate.resolve);
+      gate.resolve();
+      await until(() => handler.getPhase() === "ready");
+      await send(initialize);
+      await send({ ...initialize, id: "second-initialize" });
+      await until(() => output.length === 2);
+      assert.deepEqual(output.map(message => message.result.instructions), [expected, expected]);
+    }, { updateNotice, respond });
+  }
+});
+
+test("update notice: once per session", async () => {
+  await withWarming(async bridge => {
+    await attach(bridge);
+    await call(bridge, toolCall("first"));
+    await call(bridge, { ...initialize, id: "again" });
+    const [first, second] = await call(bridge, toolCall("third"), toolCall("fourth"));
+    assert.deepEqual(first.result.content, [textBlock('{"a":1}'), textBlock("N")]);
+    assert.deepEqual(second.result.content, [textBlock('{"a":1}')]);
+  }, { updateNotice: "N", respond: toolResults() });
+});
+
+// Starts the runner as a process. Its fetch leads to a local server that never
+// answers, and every request it makes is recorded: npm is never contacted.
+async function withRunner(test, { checkedAt = Date.now(), env = {} } = {}) {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "wiki-kit-runner-notice-"));
+  const registry = http.createServer(() => {});
+  await new Promise(resolve => registry.listen(0, "127.0.0.1", resolve));
+  const requests = path.join(directory, "requests.log");
+  const preload = path.join(directory, "preload.js");
+  fs.writeFileSync(preload, `const fs = require("fs");
+const real = globalThis.fetch;
+globalThis.fetch = (url, options) => {
+  fs.appendFileSync(${JSON.stringify(requests)}, url + "\\n");
+  return real("http://127.0.0.1:${registry.address().port}/", options);
+};
+`);
+  fs.writeFileSync(path.join(directory, "release.json"), JSON.stringify({ checkedAt, version: "999.0.0", publishedAt: 0 }));
+  const inherited = Object.entries(process.env).filter(([name]) => !/^(KB_|WIKI_KIT_|CI$)/i.test(name));
+  const child = require("node:child_process").spawn(process.execPath, ["--require", preload, require.resolve("../runtime/run-wiki-manager.mcp.js")], {
+    env: {
+      ...Object.fromEntries(inherited),
+      DOCKER_HOST: "tcp://127.0.0.1:1",
+      KB_DOCKER_DAEMON_TIMEOUT_MS: "1",
+      KB_STATE_DIR: directory,
+      KB_WORKSPACE_ROOT: directory,
+      ...env,
+    },
+    stdio: ["pipe", "pipe", "ignore"],
+    windowsHide: true,
+  });
+  let stdout = "";
+  child.stdout.on("data", chunk => { stdout += chunk; });
+  const closed = new Promise(resolve => child.on("close", resolve));
+  const limit = setTimeout(() => child.kill("SIGKILL"), 20000);
+  const asked = () => fs.existsSync(requests) ? fs.readFileSync(requests, "utf8").trim().split("\n") : [];
+  try {
+    await test({
+      asked,
+      closed,
+      child,
+      registry,
+      initialize: async () => {
+        child.stdin.write(`${JSON.stringify(initialize)}\n`);
+        await eventually(() => stdout.includes("\n"), 10000);
+        return JSON.parse(stdout.split("\n")[0]).result;
+      },
+    });
+  } finally {
+    clearTimeout(limit);
+    child.kill("SIGKILL");
+    await closed;
+    registry.closeAllConnections();
+    await new Promise(resolve => registry.close(resolve));
+    fs.rmSync(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  }
+}
+
+test("update notice: runner: announces a known version without network", async () => {
+  const { COMPATIBILITY } = require("../runtime/wiki-manager-contract.js");
+  const { updateNotice } = require("../runtime/update-check.js");
+  const notice = updateNotice({ currentVersion: COMPATIBILITY.wikiKitVersion, version: "999.0.0" });
+  for (const [env, expected] of [
+    [{}, `${notice}\n\n${manifestModule.INSTRUCTIONS}`],
+    [{ KB_UPDATE_CHECK: "0" }, manifestModule.INSTRUCTIONS],
+  ]) {
+    await withRunner(async runner => {
+      assert.equal((await runner.initialize()).instructions, expected);
+      assert.deepEqual(runner.asked(), []);
+    }, { env });
+  }
+});
+
+test("update notice: runner: a pending request delays neither the reply nor the exit", async () => {
+  await withRunner(async ({ initialize, asked, child, closed, registry }) => {
+    const pending = new Promise(resolve => registry.once("request", resolve));
+    await initialize();
+    await bounded(pending, 10000);
+    assert.deepEqual(asked(), ["https://registry.npmjs.org/@ihorleleka%2Fwiki-kit"]);
+    const started = Date.now();
+    child.stdin.end();
+    assert.equal(await closed, 0);
+    assert.ok(Date.now() - started < 4000, "the exit waited for the request");
+  }, { checkedAt: 0 });
+});
+
+test("update notice: runner: switched off, attach-only and lifecycle runs ask nothing", async () => {
+  for (const env of [{ KB_UPDATE_CHECK: "0" }, { CI: "1" }, { KB_ATTACH_ONLY: "1" }, { KB_LIFECYCLE_COMMAND: "stop" }]) {
+    await withRunner(async ({ asked, child, closed }) => {
+      child.stdin.end();
+      await closed;
+      assert.deepEqual(asked(), [], JSON.stringify(env));
+    }, { checkedAt: 0, env });
+  }
+});
 
 test("lazy init: initialize, ping and tools/list answer before the container is ready", async () => {
   await withWarming(async ({ handler, output, requests, send, gate }) => {
@@ -1701,6 +1958,25 @@ runnerTest("an ordinary checkout or an unusable .git file gets no git mount", as
       await runner.initialize();
       assert.equal(servedBy(await runner.call("wiki_tree")), `plain-${i}`);
       assert.deepEqual(gitSetup(engine.find(`plain-${i}`)), { mount: undefined, env: {} });
+    }
+  });
+});
+
+// With KB_LAZY_INIT=0 the handshake is the service's own; the notice is added to it.
+// The stand-in's runners otherwise have the check switched off.
+runnerTest("update notice: runner: a blocking start announces it too", async () => {
+  const { COMPATIBILITY } = require("../runtime/wiki-manager-contract.js");
+  const { updateNotice } = require("../runtime/update-check.js");
+  const notice = updateNotice({ currentVersion: COMPATIBILITY.wikiKitVersion, version: "999.0.0" });
+  await withFakeDocker(async ({ repository, start }) => {
+    // Checked just now, so no request is made.
+    fs.writeFileSync(path.join(repository, "release.json"), JSON.stringify({ checkedAt: Date.now(), version: "999.0.0", publishedAt: 0 }));
+    const env = { KB_LAZY_INIT: "0", KB_STATE_DIR: repository };
+    for (const [extra, added] of [[{ KB_UPDATE_CHECK: "1", CI: "" }, [notice]], [{}, []]]) {
+      const runner = start({ ...env, ...extra });
+      assert.equal((await runner.initialize()).result.instructions, added[0]);
+      const { content } = (await runner.call("wiki_tree")).result;
+      assert.deepEqual(content.map(block => block.text), ["fake-wiki", ...added]);
     }
   });
 });

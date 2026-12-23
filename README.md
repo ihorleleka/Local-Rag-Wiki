@@ -29,8 +29,8 @@ npx -y @ihorleleka/wiki-kit@latest update .
 Both add the `wiki` skill, connect the clients marked "yes" below to the wiki,
 and start the container. Your own instructions, MCP servers, and settings are
 kept. If something is in the way, such as a `wiki` skill of your own, they stop, say why
-and change nothing. Commit the result, then open a new agent session in the repository root and
-check that the `wiki_*` tools are listed (`/mcp` in Claude Code).
+and change nothing ([with APM](#updates) an update can fail halfway). Commit the result,
+then open a new agent session in the repository root and check that the `wiki_*` tools are listed (`/mcp` in Claude Code).
 
 | Client | Set up by the installer | What you do | Call the skill |
 |---|---|---|---|
@@ -89,6 +89,29 @@ starts with the first agent session.
 ### Across several repositories
 
 [Agent Bundler](https://github.com/ihorleleka/agent-bundler) applies APM packages like this one to a whole set of repositories from a single link or `.agentbundle.yaml`. Compose the bundle in the [web editor](https://ihorleleka.dev/forge/agent-bundler/); its `wiki-superpowers` sample installs this wiki together with superpowers. The two complement each other: a bundle sets the agents up, and the wiki gives them the project knowledge.
+
+### Updates
+
+When a new version is out, your agent offers it, at the earliest 24 hours after
+the release:
+
+- **Yes:** the agent updates the repository and names the changed files. Commit
+  them and open a new session.
+- **No:** you are not asked about that version again in this copy of the repository.
+
+DeepSeek Harness updates repositories [by itself](#deepseek-harness). To turn all of
+this off, set [`KB_UPDATE_CHECK=0`](./docs/technical.md#updates) in the `env` of the
+repository's MCP entry or in your own environment. If you use DeepSeek Harness, update a
+bundle of 0.8.0 or older before you put it in the entry.
+
+Repositories on 0.8.0 or older do not announce new versions yet. Run the update
+command [above](#install) once in each of them. From 0.5.0 on, a prompt in DeepSeek
+Harness with an updated bundle does the same, except in repositories installed with APM.
+
+The same command works for repositories set up with APM or Agent Bundler: there
+it lets APM make the change. If another APM package or an `.agentbundle.yaml`
+decides the version, it changes nothing and tells you where to update it. If APM
+itself fails, it may leave changed files; `git status` shows them.
 
 ## Day-to-day use
 
@@ -153,6 +176,20 @@ wiki, without a separate approval; the model gets the `wiki_*` tools from its
 second step, or later if the container is still starting. Relevant notes are
 suggested automatically. Prefix a prompt with `$wiki ` to search always.
 Subagents have no wiki tools.
+
+If the repository uses an older version than the bundle, DSH updates it at that first
+prompt, without asking. The agent then tells you, and you commit the changed files.
+Repositories installed with APM are not updated this way: there the agent offers the
+update and you decide. DSH also leaves a repository alone when somebody edited the files
+of its `wiki` skill. If an update fails, the wiki keeps working on the old version and
+the DSH log says why.
+
+The agent also tells you when there is a newer bundle. To update it, run this and
+restart DSH:
+
+```bash
+dsh plugin --profile web add @ihorleleka/wiki-kit@latest
+```
 
 ## More
 

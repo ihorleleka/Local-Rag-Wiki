@@ -10,6 +10,8 @@ for (const name of Object.keys(process.env)) if (/^(KB|WIKI_KIT)_/i.test(name)) 
 // install/update provision Docker by default; these installer tests must stay
 // hermetic. Individual scenarios opt back in by overriding this variable.
 process.env.WIKI_KIT_SKIP_DOCKER = "1";
+// No runner started by these tests asks npm for a newer version.
+process.env.KB_UPDATE_CHECK = "0";
 // Fail closed: a child process that slips past a skip or a fake finds no daemon
 // and names no volume a real wiki uses.
 const NO_DOCKER_HOST = process.platform === "win32"
@@ -42,6 +44,9 @@ const {
   ROOT,
   "runtime", "wiki-manager-contract.js"
 ));
+const { hashSkillFile, RELEASED_SKILL_FILES } = require(path.join(ROOT, "runtime", "released-skill-files.js"));
+const { availableUpdate, isDismissed, repositoryKey } = require(path.join(ROOT, "runtime", "update-check.js"));
+const { findApmInstall, isLockUnreadable, lockedServer, runApm } = require(path.join(ROOT, "runtime", "apm-install.js"));
 
 // Throws, so that `finally` blocks stop what a scenario started.
 function fail(message) {
@@ -682,6 +687,8 @@ function verifyPublishedPackage() {
     "runtime/run-wiki-manager.mcp.js",
     "runtime/wiki-manager-contract.js",
     "runtime/wiki-manager-manifest.js",
+    "runtime/apm-install.js",
+    "runtime/released-skill-files.js",
     "skills/wiki/SKILL.md",
     "skills/wiki/references/authoring.md",
     "skills/wiki/references/recovery.md",
@@ -1211,8 +1218,15 @@ const file = (name) => path.join(state, name);
 const load = (name) => { try { return JSON.parse(fs.readFileSync(file(name), "utf8")); } catch { return null; } };
 const fail = (message) => { console.error(message); process.exit(1); };
 fs.appendFileSync(path.join(state, "calls.log"), args.join(" ") + "\\n");
-if (args[0] === "info") console.log("fake");
+if (args[0] === "info" && process.env.FAKE_NO_DAEMON) fail("Cannot connect to the Docker daemon");
+else if (args[0] === "info") console.log("fake");
+else if (args[0] === "image" && process.env.FAKE_NO_IMAGE) fail("Error: No such image");
 else if (args[0] === "image") console.log("[{}]");
+else if (args[0] === "pull") {
+  // How far the update was when the pull began.
+  fs.writeFileSync(path.join(state, "pull.log"), fs.existsSync(process.env.FAKE_WATCH || "") ? fs.readFileSync(process.env.FAKE_WATCH) : "");
+  if (process.env.FAKE_PULL_FAILS) fail("no such host");
+}
 else if (args[0] === "run") {
   const name = option("--name");
   const volume = args.find((arg) => arg.endsWith(":/workspace/.kb"));
@@ -1284,7 +1298,8 @@ http.createServer((request, response) => {
     const payload = message.params.name === "wiki_search"
       ? { results: ready ? [{ source: "a.md", relevance_score: 1 }] : [], diagnostics: ready ? {} : { message: "treat this as a knowledge gap" } }
       : { total_files: 1, files: [], verification: { queue: ready ? ["a.md"] : [] }, audit: { status: "idle", stale: (audits += 1) === 1, last_success_utc: stamp }, index: state };
-    send(200, { jsonrpc: "2.0", id: message.id, result: { structuredContent: payload, content: [] } });
+    const result = process.env.FAKE_TEXT ? { content: [{ type: "text", text: JSON.stringify(payload) }] } : { structuredContent: payload, content: [] };
+    send(200, { jsonrpc: "2.0", id: message.id, result });
   });
 }).listen(Number(process.argv[2]), process.argv[3]);
 setTimeout(() => process.exit(0), 60000);
@@ -1561,6 +1576,664 @@ function verifyDockerFromPath() {
   }
 }
 
+// What a check made just now would have saved: a version far ahead, out for two days.
+function knownRelease(name, version) {
+  const stateDir = path.join(ARTIFACTS_ROOT, `verify-state-${name}`);
+  prepareScratch(stateDir);
+  writeFiles(stateDir, { "release.json": JSON.stringify({ checkedAt: Date.now(), version, publishedAt: Date.now() - 48 * 60 * 60 * 1000 }) });
+  return stateDir;
+}
+
+function verifyDismissUpdate() {
+  const root = path.join(ARTIFACTS_ROOT, "verify-dismiss");
+  prepareScratch(root);
+  const stateDir = knownRelease("dismiss", "0.9.0");
+  const options = { cwd: root, env: { ...process.env, KB_STATE_DIR: stateDir } };
+  const offered = () => availableUpdate({ currentVersion: "0.8.0", key: repositoryKey(root), stateDir });
+  for (const args of [[], ["."], [".", "latest"], [".", "0.9.0", "more"]]) {
+    expectFailure(process.execPath, [CLI, "dismiss-update", ...args], "dismiss-update takes a target and a version", options);
+  }
+  assert(offered() === "0.9.0", "the newer version was not offered before the answer");
+  const output = wiki(["dismiss-update", ".", "0.9.0"], options).stdout;
+  assert(output.trim().split("\n").length === 1 && output.includes("0.9.0"), `dismiss-update did not confirm in one line: ${output}`);
+  assert(offered() === null, "a dismissed version is still offered");
+  const dismissed = (version) => isDismissed({ key: repositoryKey(root), version, stateDir });
+  assert(dismissed("0.9.0") && dismissed("0.8.9") && !dismissed("0.9.1"), "isDismissed does not follow the answer");
+  assert(!isDismissed({ key: "other", version: "0.9.0", stateDir }), "another repository's answer counted");
+
+  // A state folder that cannot be written: the answer is not reported as saved.
+  writeFiles(root, { "not-a-folder": "" });
+  expectFailure(process.execPath, [CLI, "dismiss-update", ".", "0.9.0"], "could not save", { cwd: root, env: { ...process.env, KB_STATE_DIR: path.join(root, "not-a-folder") } });
+}
+
+function verifyUnattendedUpdate() {
+  // The path comes from the environment, so a shell never reads it.
+  const root = path.join(ARTIFACTS_ROOT, "verify-unattended", "a & b %PATH%");
+  prepareScratch(root);
+  writeFiles(root, { ".mcp.json": JSON.stringify({ mcpServers: { "wiki-manager": { command: "npx", args: ["-y", OLD_SPEC, "mcp"] } } }) });
+  const at = (target) => ({ env: { ...process.env, KB_WORKSPACE_ROOT: target } });
+  expectFailure(process.execPath, [CLI, "update", "--unattended"], "KB_WORKSPACE_ROOT");
+  expectFailure(process.execPath, [CLI, "update", root, "--unattended"], "--unattended takes its target from KB_WORKSPACE_ROOT", at(root));
+  for (const command of ["install", "status"]) {
+    expectFailure(process.execPath, [CLI, command, "--unattended"], "--unattended is only for update", at(root));
+  }
+  wiki(["update", "--unattended"], at(root));
+  assertEntries(root);
+  assertSkills(root);
+
+  // Nobody was asked, so an entry that is newer or somebody's own stops the update.
+  const mixed = path.join(ARTIFACTS_ROOT, "verify-unattended-mixed");
+  const servers = (key, entry) => JSON.stringify({ [key]: { "wiki-manager": entry } });
+  const npxEntry = (version) => ({ command: "npx", args: ["-y", `${PACKAGE_METADATA.name}@${version}`, "mcp"] });
+  const codex = (version) => `[mcp_servers.wiki-manager]\ncommand = "npx"\nargs = ["-y", "${PACKAGE_METADATA.name}@${version}", "mcp"]\n`;
+  const prepareMixed = (files) => {
+    prepareScratch(mixed);
+    writeFiles(mixed, { ".mcp.json": servers("mcpServers", npxEntry("0.6.0")), "AGENTS.md": LEGACY_AGENTS_BLOCK, ...files });
+  };
+  for (const [file, text, reason] of [
+    [".vscode/mcp.json", servers("servers", npxEntry("99.0.0")), "99.0.0, which is newer"],
+    [".codex/config.toml", codex("99.0.0"), "99.0.0, which is newer"],
+    ["opencode.json", servers("mcp", { type: "local", command: ["node", "my-own-runner.js"] }), "no exact version"],
+    [".vscode/mcp.json", servers("servers", npxEntry("latest")), "no exact version"],
+    [".mcp.json", servers("mcpServers", npxEntry("latest")), "no exact version"],
+  ]) {
+    prepareMixed({ [file]: text });
+    const before = snapshotTree(mixed);
+    for (const said of [file, reason]) expectFailure(process.execPath, [CLI, "update", "--unattended"], said, at(mixed));
+    assert(snapshotTree(mixed) === before, `an unattended update changed something despite ${file}: ${text}`);
+  }
+  // Older and equal entries are updated; files that update does not write do not count.
+  prepareMixed({
+    ".vscode/mcp.json": servers("servers", npxEntry(PACKAGE_METADATA.version)),
+    ".codex/config.toml": codex("0.5.0"),
+    ".cursor/mcp.json": servers("mcpServers", npxEntry("99.0.0")),
+    ".gemini/settings.json": servers("mcpServers", { command: "node", args: ["my-own-runner.js"] }),
+  });
+  wiki(["update", "--unattended"], at(mixed));
+  assertEntries(mixed);
+  // By hand, update still replaces what it finds.
+  prepareMixed({ ".vscode/mcp.json": servers("servers", npxEntry("99.0.0")) });
+  wiki(["update", mixed]);
+  assertEntries(mixed);
+
+  // A link that leaves the repository would let it steer a write nobody asked for.
+  const linked = path.join(ARTIFACTS_ROOT, "verify-unattended-linked");
+  const outside = path.join(ARTIFACTS_ROOT, "verify-unattended-outside");
+  const abandoned = `settings.json.wiki-kit-${spawnSync(process.execPath, ["-e", ""]).pid}-0.tmp`;
+  for (const [dir, files] of [
+    [".vscode", { "mcp.json": "{}\n", [abandoned]: "" }],
+    [".vscode", null], // a link to a folder that is not there
+    [".codex", { "config.toml": `[mcp_servers.wiki-manager]\ncommand = "npx"\nargs = ["-y", "${OLD_SPEC}", "mcp"]\n` }],
+  ]) {
+    prepareScratch(linked);
+    prepareScratch(outside);
+    // Left by a killed run, inside the repository and, above, outside it.
+    writeFiles(linked, { "AGENTS.md": LEGACY_AGENTS_BLOCK, [abandoned]: "" });
+    if (files) writeFiles(outside, files);
+    else fs.rmdirSync(outside);
+    link(outside, path.join(linked, dir));
+    const before = [snapshotTree(linked), files && snapshotTree(outside)];
+    expectFailure(process.execPath, [CLI, "update", "--unattended"], "outside the repository", at(linked));
+    assert(snapshotTree(linked) === before[0], `a refused unattended update changed the repository (${dir})`);
+    assert(files ? snapshotTree(outside) === before[1] : !fs.existsSync(outside), `an unattended update wrote through ${dir}`);
+  }
+
+  // With nothing to change behind the link, the update runs and leaves that folder alone.
+  prepareScratch(linked);
+  prepareScratch(outside);
+  writeFiles(linked, { [abandoned]: "" });
+  writeFiles(outside, { [abandoned]: "" });
+  link(outside, path.join(linked, ".dsh"));
+  wiki(["update", "--unattended"], at(linked));
+  assert(!fs.existsSync(path.join(linked, abandoned)), "an unattended update left an abandoned file behind");
+  assert(fs.existsSync(path.join(outside, abandoned)), "an unattended update removed a file through a link");
+
+  // Asked for by hand, update follows the link as before.
+  prepareScratch(linked);
+  prepareScratch(outside);
+  link(outside, path.join(linked, ".vscode"));
+  wiki(["update", linked]);
+  assert(fs.existsSync(path.join(outside, "mcp.json")), "update no longer follows a linked folder");
+}
+
+// A link to a file, which Windows lets only some users create.
+function linkFile(target, file) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  try {
+    fs.symlinkSync(target, file, "file");
+    return true;
+  } catch (error) {
+    if (process.platform === "win32" && error.code === "EPERM") return false;
+    throw error;
+  }
+}
+
+function verifyUnattendedFileLinks() {
+  const root = path.join(ARTIFACTS_ROOT, "verify-file-link");
+  const outside = path.join(ARTIFACTS_ROOT, "verify-file-link-outside");
+  prepareScratch(root);
+  prepareScratch(outside);
+  writeFiles(outside, { "mcp.json": "{}\n" });
+  if (!linkFile(path.join(outside, "mcp.json"), path.join(root, ".mcp.json"))) {
+    console.log("verify: file links are not allowed here; skipped");
+    return;
+  }
+  const env = { ...process.env, KB_WORKSPACE_ROOT: root };
+  const refused = () => {
+    const before = [snapshotTree(root), snapshotTree(outside)];
+    expectFailure(process.execPath, [CLI, "update", "--unattended"], "outside the repository", { env });
+    assert(snapshotTree(root) === before[0] && snapshotTree(outside) === before[1], "a refused unattended update changed something");
+  };
+  refused();
+
+  // Removing a file changes the folder it is in, wherever its own link leads.
+  prepareScratch(root);
+  prepareScratch(outside);
+  writeFiles(root, { "client.js": "// Workspace-delivered fork of @deepseek-ai/dsh-mcp-client\n" });
+  linkFile(path.join(root, "client.js"), path.join(outside, ".dsh-mcp-client.js"));
+  link(outside, path.join(root, ".dsh"));
+  refused();
+}
+
+// Linux and macOS follow a link before the `..` behind it, so the text of a link
+// does not say where it leads. Windows collapses the text first.
+function verifyUnattendedLinkChains() {
+  if (process.platform === "win32") {
+    console.log("verify: Windows collapses link text itself; skipped");
+    return;
+  }
+  const area = path.join(ARTIFACTS_ROOT, "verify-link-chain");
+  const root = path.join(area, "repo");
+  const elsewhere = path.join(area, "somewhere");
+  const env = { ...process.env, KB_WORKSPACE_ROOT: root };
+  const abandoned = `mcp.json.wiki-kit-${spawnSync(process.execPath, ["-e", ""]).pid}-0.tmp`;
+  // `linked` reads as <repo>/victim, and is <area>/somewhere/victim.
+  const reset = (linked, files) => {
+    prepareScratch(area);
+    writeFiles(root, { "victim/keep": "" });
+    fs.mkdirSync(path.join(elsewhere, "deep"), { recursive: true });
+    if (files) writeFiles(path.join(elsewhere, "victim"), files);
+    fs.symlinkSync("../somewhere/deep", path.join(root, "sub"));
+    fs.symlinkSync("sub/../victim", path.join(root, linked));
+  };
+  // A folder without the file, which older code wrote to, then with it, and no folder at all.
+  for (const files of [{ [abandoned]: "" }, { "mcp.json": "{}\n", [abandoned]: "" }, null]) {
+    reset(".vscode", files);
+    const before = [snapshotTree(root), snapshotTree(elsewhere)];
+    expectFailure(process.execPath, [CLI, "update", "--unattended"], "outside the repository", { env });
+    assert(snapshotTree(root) === before[0] && snapshotTree(elsewhere) === before[1], `an unattended update wrote through a link chain (${Object.keys(files || {})})`);
+  }
+  // Nothing to change there: only the abandoned file could be touched.
+  reset(".dsh", { [abandoned]: "" });
+  wiki(["update", "--unattended"], { env });
+  assert(fs.existsSync(path.join(elsewhere, "victim", abandoned)), "an unattended update removed a file through a link chain");
+}
+
+// Every version's files are known, so an update nobody asked for can tell an edited one.
+function verifyReleasedSkillFiles() {
+  const source = path.join(ROOT, "skills", "wiki");
+  const walk = (dir) => fs.readdirSync(dir, { withFileTypes: true }).flatMap((entry) => (
+    entry.isDirectory() ? walk(path.join(dir, entry.name)) : [path.relative(source, path.join(dir, entry.name)).replace(/\\/g, "/")]
+  ));
+  for (const file of walk(source)) {
+    const hash = hashSkillFile(fs.readFileSync(path.join(source, file)));
+    assert(RELEASED_SKILL_FILES[file]?.includes(hash), `add this version of skills/wiki/${file} to runtime/released-skill-files.js: ${hash}`);
+  }
+  assert(hashSkillFile(Buffer.from("a\r\nb\r\n")) === hashSkillFile(Buffer.from("a\nb\n")), "line endings change the hash of a skill file");
+}
+
+function verifyUnattendedSkills() {
+  const root = path.join(ARTIFACTS_ROOT, "verify-unattended-skills");
+  const env = { ...process.env, KB_WORKSPACE_ROOT: root };
+  const packaged = (file) => fs.readFileSync(path.join(ROOT, "skills", "wiki", file), "utf8").replace(/\r\n/g, "\n");
+  const prepare = (files) => {
+    prepareScratch(root);
+    writeFiles(root, { ".mcp.json": claudeConfig("0.6.0"), "AGENTS.md": LEGACY_AGENTS_BLOCK, ...files });
+  };
+  const edited = `${packaged("SKILL.md")}\nOur own rule.\n`;
+  for (const [file, content] of [
+    [".agents/skills/wiki/SKILL.md", edited],
+    [".claude/skills/wiki/SKILL.md", edited.replace(/\n/g, "\r\n")],
+    [".claude/skills/wiki/references/authoring.md", `${packaged("references/authoring.md")}more\n`],
+    [".agents/skills/wiki/agents/openai.yaml", `${packaged("agents/openai.yaml")}# ours\n`],
+  ]) {
+    prepare({ [file]: content });
+    const before = snapshotTree(root);
+    for (const args of [["update", "--unattended"], ["update", "--unattended", "--skip-root"]]) {
+      for (const said of [file, "nothing was changed"]) expectFailure(process.execPath, [CLI, ...args], said, { env });
+      assert(snapshotTree(root) === before, `an unattended update changed something despite an edited ${file}`);
+    }
+    wiki(["update", root]);
+    assertSkills(root);
+  }
+
+  // The copy in a folder that only an old install used would be removed.
+  prepare({});
+  writeLegacyInstall(root, "ai");
+  const before = snapshotTree(root);
+  expectFailure(process.execPath, [CLI, "update", "--unattended"], "ai/skills/wiki/SKILL.md", { env });
+  assert(snapshotTree(root) === before, "an unattended update removed an edited skill file");
+
+  // Released files are replaced, whatever their line endings, and own files beside them stay.
+  const old = fs.readFileSync(path.join(__dirname, "fixtures", "skill-recovery-0.7.0.md"), "utf8").replace(/\r\n/g, "\n");
+  const recovery = ".agents/skills/wiki/references/recovery.md";
+  for (const text of [old, old.replace(/\n/g, "\r\n")]) {
+    prepare({ [recovery]: text, ".claude/skills/wiki/SKILL.md": packaged("SKILL.md").replace(/\n/g, "\r\n"), ".agents/skills/wiki/notes.md": "mine" });
+    wiki(["update", "--unattended"], { env });
+    assertSkills(root);
+    assert(fs.readFileSync(path.join(root, ".agents/skills/wiki/notes.md"), "utf8") === "mine", "a user file beside the skill changed");
+  }
+}
+
+// Without an image the new files would name a version that cannot start.
+function verifyUnattendedPull() {
+  const fake = fakeDocker("pull", { WIKI_KIT_SKIP_DOCKER: "", KB_IMAGE: "fake/image:1" });
+  const config = path.join(fake.root, ".mcp.json");
+  const log = path.join(ARTIFACTS_ROOT, "verify-service-pull-state", "calls.log");
+  const attempt = (env, files = {}, { args = ["update", "--unattended"], readOnly } = {}) => {
+    fake.dispose();
+    prepareScratch(fake.root);
+    writeFiles(fake.root, { ".mcp.json": claudeConfig("0.6.0"), ...files });
+    fs.writeFileSync(log, "");
+    const before = snapshotTree(fake.root);
+    if (readOnly) fs.chmodSync(path.join(fake.root, readOnly), 0o444);
+    const result = fake.cli(args, { KB_WORKSPACE_ROOT: fake.root, FAKE_WATCH: config, ...env });
+    if (readOnly) fs.chmodSync(path.join(fake.root, readOnly), 0o644);
+    return {
+      ...result, output: `${result.stdout}${result.stderr}`, unchanged: snapshotTree(fake.root) === before,
+      pulls: fake.calls().filter((call) => call.startsWith("pull")).length,
+    };
+  };
+  const seen = () => fs.readFileSync(path.join(path.dirname(log), "pull.log"), "utf8");
+  try {
+    const refused = attempt({ FAKE_PULL_FAILS: "1", FAKE_NO_IMAGE: "1" });
+    assert(refused.status === 1 && refused.unchanged && refused.pulls === 1, `an update without its image was not stopped: ${refused.output}`);
+    assert(!fs.existsSync(path.join(fake.root, ".agents")), "a stopped update left a folder behind");
+    for (const said of ["fake/image:1", "nothing was changed"]) assert(refused.output.includes(said), `the stop does not say ${said}: ${refused.output}`);
+
+    for (const env of [{}, { FAKE_PULL_FAILS: "1" }]) {
+      const updated = attempt(env);
+      assert(updated.status === 0 && updated.output.includes("container started"), `an unattended update failed: ${updated.output}`);
+      assert(updated.pulls === 1, `the image was pulled ${updated.pulls} times`);
+      assert(seen() === claudeConfig("0.6.0"), "the image was pulled after a file had changed");
+      assertEntries(fake.root);
+    }
+
+    const offline = attempt({ FAKE_NO_DAEMON: "1", FAKE_NO_IMAGE: "1" });
+    assert(offline.status === 0 && offline.pulls === 0 && offline.output.includes("Docker is not reachable"), `an unattended update needs the daemon: ${offline.output}`);
+    assertEntries(fake.root);
+    const skipped = attempt({ WIKI_KIT_SKIP_DOCKER: "1" });
+    assert(skipped.status === 0 && fake.calls().join("") === "", `a skipped Docker setup called docker: ${skipped.output}`);
+
+    // The other stops need no download.
+    const edited = `${fs.readFileSync(path.join(ROOT, "skills/wiki/SKILL.md"), "utf8")}ours\n`;
+    for (const [files, options] of [
+      [{ ".mcp.json": claudeConfig("99.0.0") }],
+      [{ "apm.lock.yaml": lockOf() }],
+      [{ ".claude/skills/wiki/SKILL.md": edited }],
+      // Root may write to a read-only file.
+      ...(process.getuid?.() === 0 ? [] : [[{ ".vscode/mcp.json": "{}\n" }, { readOnly: ".vscode/mcp.json" }]]),
+    ]) {
+      const stopped = attempt({}, files, options);
+      assert(stopped.status === 1 && stopped.unchanged && stopped.pulls === 0, `the image was pulled before a stop (${Object.keys(files)}): ${stopped.output}`);
+    }
+
+    // Asked for by hand, the files change although there is no image.
+    const byHand = attempt({ FAKE_PULL_FAILS: "1", FAKE_NO_IMAGE: "1" }, {}, { args: ["update", fake.root] });
+    assert(byHand.status === 0 && byHand.pulls === 1 && byHand.output.includes("Docker setup incomplete"), `update by hand changed: ${byHand.output}`);
+    assert(seen() !== claudeConfig("0.6.0"), "update by hand pulls before it changes files");
+    assertEntries(fake.root);
+  } finally {
+    fake.dispose();
+  }
+}
+
+// The runner would resolve a relative KB_WORKSPACE_ROOT again, from the repository.
+function verifyRelativeWorkspaceRoot() {
+  const fake = fakeDocker("relative", { WIKI_KIT_SKIP_DOCKER: "", KB_IMAGE: "fake/image:1" });
+  try {
+    const result = fake.cli(["update", "--unattended"], { KB_WORKSPACE_ROOT: path.relative(ROOT, fake.root) });
+    assert(result.status === 0 && result.stdout.includes("container started"), `unattended update failed: ${result.stdout}${result.stderr}`);
+    const wikiSource = JSON.parse(fs.readFileSync(path.join(ARTIFACTS_ROOT, "verify-service-relative-state", "fake-relative"), "utf8"))
+      .mounts.find(([, target]) => target.endsWith("/wiki"))?.[0];
+    assert(wikiSource && path.resolve(wikiSource) === path.join(fake.root, "wiki"), `the container got another folder's wiki: ${wikiSource}`);
+  } finally {
+    fake.dispose();
+  }
+}
+
+// The CLI reads the runner's replies itself; a notice meant for agents would spoil them.
+async function verifyNoNoticeInCli() {
+  const fake = fakeDocker("notice", { FAKE_TEXT: "1", KB_UPDATE_CHECK: "1", KB_STATE_DIR: knownRelease("notice", "99.0.0") });
+  delete fake.env.CI;
+  delete fake.env.KB_IMAGE;
+  try {
+    for (const args of [["search", fake.root, "q"], ["search", fake.root, "q", "--json"], ["schema-report", fake.root, "--json"]]) {
+      const result = await fake.start(args);
+      assert(result.status === 0, `${args[0]} failed: ${result.stdout}${result.stderr}`);
+      assert(!`${result.stdout}${result.stderr}`.includes("99.0.0"), `${args[0]} printed the update notice: ${result.stdout}${result.stderr}`);
+      if (args.includes("--json")) JSON.parse(result.stdout);
+      else assert(result.stdout.includes("1 result(s)"), `search lost its results: ${result.stdout}`);
+    }
+  } finally {
+    fake.dispose();
+  }
+}
+
+const APM_PACKAGE = "ihorleleka/Local-Rag-Wiki";
+const manifestOf = (...items) => ["name: app", "version: 1.0.0", "dependencies:", "  apm:", ...items.map((item) => `    ${item}`), "  mcp: []", ""].join("\n");
+// As APM 0.39.4 writes it; `owners:` names the package again. `server` is the kit
+// version of the MCP server APM set up, or null when it set up none.
+const lockOf = (extra = [], repository = "ihorleleka/local-rag-wiki", server = "0.0.1") => [
+  "lockfile_version: '4'",
+  "dependencies:",
+  "- repo_url: acme/other",
+  "  version: 1.0.0",
+  `- repo_url: ${repository}`,
+  "  materialization_repo_url: ihorleleka/Local-Rag-Wiki",
+  "  name: local-rag-wiki",
+  "  host: github.com",
+  "  resolved_ref: 0.7.0",
+  "  version: 0.7.0",
+  ...extra,
+  "  deployed_files:",
+  "  - .claude/skills/wiki",
+  "deployments:",
+  "- kind: project-relative",
+  "  owners:",
+  "  - ihorleleka/local-rag-wiki",
+  "  active_owner: ihorleleka/local-rag-wiki",
+  "mcp_configs:",
+  "  other-server:",
+  "    args:",
+  `    - '${PACKAGE_METADATA.name}@98.0.0'`,
+  ...(server ? ["  wiki-manager:", "    name: wiki-manager", "    args:", "    - -y", `    - '${PACKAGE_METADATA.name}@${server}'`, "    - mcp", "    command: npx"] : []),
+  "mcp_target_servers:",
+  "  claude:",
+  "  - wiki-manager",
+  "",
+].join("\n");
+const lockWith = (server) => lockOf([], undefined, server);
+const conflictedLock = `${lockWith("0.0.1")}<<<<<<< HEAD\nlocal: 1\n=======\nlocal: 2\n>>>>>>> other\n`;
+const bundleOf = (item) => `schemaVersion: 1\nname: team\nrepositories:\n  - name: app\n    path: app\n    apm:\n      name: app\n      dependencies:\n        apm:\n          - ${item}\n`;
+
+function verifyApmDetection() {
+  const area = path.join(ARTIFACTS_ROOT, "verify-apm-detection");
+  const root = path.join(area, "team", "app");
+  const found = (files) => {
+    prepareScratch(area);
+    fs.mkdirSync(root, { recursive: true });
+    writeFiles(root, files);
+    return findApmInstall(root);
+  };
+  const same = (actual, expected, message) => assert(JSON.stringify(actual) === JSON.stringify(expected), `${message}: ${JSON.stringify(actual)}`);
+  const direct = { pinned: false, via: null, bundleFile: null };
+
+  same(found({ "apm.yml": manifestOf(`- ${APM_PACKAGE}`) }), null, "an install was found without a lock");
+  same(found({ "apm.lock.yaml": lockOf() }), direct, "the lock entry was not found");
+  same(found({ "apm.lock.yaml": lockOf().replace(/\n/g, "\r\n") }), direct, "a lock with CRLF was not read");
+  same(found({ "apm.lock.yaml": lockOf([], '"ihorleleka/local-rag-wiki" # wiki') }), direct, "a quoted value was not read");
+  same(found({ "apm.lock.yaml": lockOf([], "acme/another") }), null, "a name under owners: counted as an install");
+  const large = Array.from({ length: 200000 }, (_, index) => `  - file-${index}`);
+  same(found({ "apm.lock.yaml": lockOf(["  files:", ...large]) }), direct, "a large lock was not read");
+  assert(!isLockUnreadable(root), "a large lock counted as unreadable");
+  // A repository may make these files as slow to read as it can. They take well under
+  // 0.1 s; a scan that grows with the square of their size takes several seconds.
+  const nested = Array.from({ length: 2600 }, (_, depth) => `  ${" ".repeat(depth)}- a`).join("\n");
+  const spaces = `  name: ${" ".repeat(200000)}x\u2028x`;
+  for (const [name, text] of [["nested lists", nested], ["a value of spaces", spaces]]) {
+    prepareScratch(area);
+    writeFiles(root, { "apm.lock.yaml": lockOf(["  files:", text]), "apm.yml": `${manifestOf(`- ${APM_PACKAGE}#0.7.0`)}${text}\n`, ".agentbundle.yaml": text });
+    const started = Date.now();
+    same(findApmInstall(root), { ...direct, pinned: true }, `${name} hid the install`);
+    same(lockedServer(root), { version: "0.0.1" }, `${name} hid the server`);
+    assert(Date.now() - started < 2500, `reading ${name} took ${Date.now() - started} ms`);
+  }
+  const oversized = lockOf(["  files:", ...Array.from({ length: 270000 }, (_, index) => `  - file-${index}`)]);
+  assert(oversized.length > 4 * 1024 * 1024, "the oversized lock is too small");
+  same(found({ "apm.lock.yaml": oversized }), null, "a lock above the size limit was read");
+  assert(isLockUnreadable(root), "a lock above the size limit counted as readable");
+  same(found({ "apm.lock.yaml/keep": "" }), null, "a lock that is a folder was not survived");
+  assert(isLockUnreadable(root), "a lock that is a folder counted as readable");
+  for (const text of [conflictedLock, conflictedLock.replace(/\n/g, "\r\n")]) {
+    same(found({ "apm.lock.yaml": text }), null, "an install was found in a lock with conflict markers");
+    assert(isLockUnreadable(root), "a lock with conflict markers counted as readable");
+  }
+  for (const text of [lockWith("0.7.0"), lockWith("0.7.0").replace(/\n/g, "\r\n"), `\uFEFF${lockWith("0.7.0")}`]) {
+    same(found({ "apm.lock.yaml": text }), direct, "the lock entry was not found");
+    same(lockedServer(root), { version: "0.7.0" }, "wrong server version in the lock");
+  }
+  found({ "apm.lock.yaml": lockWith("latest") });
+  same(lockedServer(root), { version: null }, "a tag counted as an exact version");
+  found({ "apm.lock.yaml": lockWith(null) });
+  same(lockedServer(root), null, "a server was found in a lock without one");
+
+  // `via` is printed, so only a plain package name may come out of the lock.
+  for (const [extra, via] of [
+    [["  depth: 1"], null],
+    [["  depth: 2", "  resolved_by: acme/agent-setup"], "acme/agent-setup"],
+    [["  resolved_by: 'acme/agent-setup'"], "acme/agent-setup"],
+    [["  depth: 2"], "another package"],
+    [["  depth: 2", "  resolved_by: acme/x; run this"], "another package"],
+    [["  depth: 2", '  resolved_by: "acme/\u001b[2J"'], "another package"],
+    [["  depth: 2", `  resolved_by: acme/${"x".repeat(500)}`], "another package"],
+  ]) same(found({ "apm.lock.yaml": lockOf(extra) }), { ...direct, via }, `wrong package for ${extra}`);
+
+  for (const [items, pinned] of [
+    [[`- ${APM_PACKAGE}#0.7.0`], true],
+    [["- acme/other#1.0.0", `- "${APM_PACKAGE}#0.7.0" # wiki`], true],
+    [[`- https://github.com/${APM_PACKAGE}.git#0.7.0`], true],
+    [[`- git: ${APM_PACKAGE}`, '  ref: "0.7.0"'], true],
+    [["- ref: 0.7.0", "  # the wiki", "", `  git: ${APM_PACKAGE}`], true],
+    [[`- ${APM_PACKAGE}`], false],
+    [[`- ${APM_PACKAGE}#main`], false],
+    [[`- git: ${APM_PACKAGE}`, "- git: acme/other", "  ref: 0.7.0"], false],
+    [[`# - ${APM_PACKAGE}#0.7.0`, `- ${APM_PACKAGE}`], false],
+    [["- acme/Local-Rag-Wiki#0.7.0", `- ${APM_PACKAGE}`], false],
+  ]) {
+    for (const text of [manifestOf(...items), manifestOf(...items).replace(/\n/g, "\r\n")]) {
+      same(found({ "apm.lock.yaml": lockOf(), "apm.yml": text }), { ...direct, pinned }, `wrong pin for ${items}`);
+    }
+  }
+
+  const lock = { "apm.lock.yaml": lockOf() };
+  same(found({ ...lock, "../.agentbundle.yaml": bundleOf(`${APM_PACKAGE}#0.7.0`) }), { ...direct, bundleFile: path.join(area, "team", ".agentbundle.yaml") }, "the bundle above was not found");
+  same(found({ ...lock, ".agentbundle.yaml": bundleOf(`git: ${APM_PACKAGE}\n            ref: 0.7.0`) }), { ...direct, bundleFile: path.join(root, ".agentbundle.yaml") }, "the bundle in the repository was not found");
+  for (const item of [APM_PACKAGE, "acme/other#0.7.0"]) {
+    same(found({ ...lock, "../.agentbundle.yaml": bundleOf(item) }), direct, `a bundle that sets no wiki version counted (${item})`);
+  }
+}
+
+// A stand-in for npx in a folder whose name a shell could misread. mode.json says what
+// it does: `write` files in the working directory, `hang` with a child, or `exit`.
+function fakeNpx() {
+  const bin = path.join(ARTIFACTS_ROOT, "fake npx & (co) %TEMP%");
+  prepareScratch(bin);
+  writeFiles(bin, {
+    "npx.js": `
+const fs = require("fs");
+const path = require("path");
+const mode = JSON.parse(fs.readFileSync(path.join(__dirname, "mode.json"), "utf8"));
+const log = { args: process.argv.slice(2), cwd: process.cwd(), stdin: fs.readFileSync(0, "utf8"), git: [process.env.GIT_TERMINAL_PROMPT, process.env.GCM_INTERACTIVE] };
+if (mode.hang) log.pids = [process.pid, require("child_process").spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore" }).pid];
+fs.appendFileSync(path.join(__dirname, "npx.log"), JSON.stringify(log) + "\\n");
+if (mode.hang) setTimeout(() => {}, 60000);
+else {
+  for (const [file, text] of Object.entries(mode.write || {})) fs.writeFileSync(file, text);
+  console.log("output of apm");
+  process.exitCode = mode.exit || 0;
+}
+`,
+    // cmd.exe looks for a bare name in the working directory first.
+    "npx.cmd": `@echo off\r\ncall planted-tool 2>nul\r\n"${process.execPath}" "%~dp0npx.js" %*\r\n`,
+    "npx": `#!/bin/sh\nexec "${process.execPath}" "\${0%/*}/npx.js" "$@"\n`,
+  });
+  fs.chmodSync(path.join(bin, "npx"), 0o755);
+  const log = path.join(bin, "npx.log");
+  return {
+    bin,
+    set: (mode) => {
+      fs.rmSync(log, { force: true });
+      writeFiles(bin, { "mode.json": JSON.stringify(mode) });
+    },
+    runs: () => (fs.existsSync(log) ? fs.readFileSync(log, "utf8").trim().split("\n").map(JSON.parse) : []),
+  };
+}
+
+const claudeConfig = (version) => JSON.stringify({ mcpServers: { "wiki-manager": { command: "npx", args: ["-y", `${PACKAGE_METADATA.name}@${version}`, "mcp"] } } });
+const KIT = PACKAGE_METADATA.version;
+
+function verifyApmUpdate() {
+  const npx = fakeNpx();
+  const fake = fakeDocker("apm", { WIKI_KIT_SKIP_DOCKER: "" });
+  fake.env.PATH = [npx.bin, fake.bin].join(path.delimiter);
+  const calls = path.join(ARTIFACTS_ROOT, "verify-service-apm-state", "calls.log");
+  const pinned = { "apm.yml": manifestOf(`- ${APM_PACKAGE}#0.0.1`), "apm.lock.yaml": lockOf(), ".mcp.json": claudeConfig("0.0.1") };
+  const free = { ...pinned, "apm.yml": manifestOf(`- ${APM_PACKAGE}`) };
+  // What APM writes: the lock always, a client config only for its targets.
+  const wrote = (version, files = {}) => ({ write: { "apm.lock.yaml": lockWith(version), ...files } });
+  const updated = wrote(KIT, { ".mcp.json": claudeConfig(KIT) });
+  // Runs one command and checks what npx was asked; `docker` tells whether it may be used.
+  const attempt = ({ files, mode = updated, args = ["update", "."], env = {}, status = 0, says = [], npxArgs = null, docker = false }) => {
+    // The last service still uses the folder for a moment after it is stopped.
+    fake.dispose();
+    fs.rmSync(fake.root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+    prepareScratch(fake.root);
+    // Only a CLI that writes itself would touch AGENTS.md, and only cmd.exe would find the tool.
+    writeFiles(fake.root, { ...files, "AGENTS.md": LEGACY_AGENTS_BLOCK, "planted-tool.cmd": "@echo x> planted.log\r\n" });
+    for (const file of Object.keys(files).filter((file) => /(^|\/)npx$/.test(file))) fs.chmodSync(path.join(fake.root, file), 0o755);
+    npx.set(mode);
+    fs.rmSync(calls, { force: true });
+    const before = snapshotTree(fake.root);
+    const result = spawnSync(process.execPath, [CLI, ...args], { cwd: fake.root, env: { ...fake.env, ...env }, encoding: "utf8", windowsHide: true, input: "y\n", timeout: 90000 });
+    const output = `${result.stdout}${result.stderr}`;
+    const name = `${args.join(" ")} (${JSON.stringify(mode)})`;
+    assert(result.status === status, `${name} ended with ${result.status}: ${output}`);
+    for (const text of says) assert(output.includes(text), `${name} did not say "${text}": ${output}`);
+    const runs = npx.runs();
+    assert(JSON.stringify(runs.map((run) => run.args)) === JSON.stringify(npxArgs ? [npxArgs] : []), `${name} ran npx with ${JSON.stringify(runs)}`);
+    if (npxArgs) {
+      assert(fs.realpathSync.native(runs[0].cwd) === fs.realpathSync.native(fake.root), `APM ran in ${runs[0].cwd}`);
+      assert(runs[0].stdin === "", "APM could read the user's input");
+      assert(runs[0].git.join() === "0,never", `git may ask for a password: ${runs[0].git}`);
+      if (!mode.hang) assert(output.includes("output of apm"), `APM's output was not shown: ${output}`);
+      for (const [file, text] of Object.entries(mode.write || {})) {
+        assert(fs.readFileSync(path.join(fake.root, file), "utf8") === text, `${name} changed ${file} after APM`);
+        writeFiles(fake.root, { [file]: files[file] ?? "" });
+        if (!(file in files)) fs.rmSync(path.join(fake.root, file));
+      }
+    }
+    assert(snapshotTree(fake.root) === before, `${name}: the kit changed files itself`);
+    assert(fs.existsSync(calls) === docker, `${name}: Docker was ${docker ? "not " : ""}used`);
+    return output;
+  };
+  const bundler = ["-y", "@ihorleleka/agent-bundler@latest", "apm"];
+  const install = [...bundler, "install", `${APM_PACKAGE}#${KIT}`];
+  const update = [...bundler, "update", APM_PACKAGE, "--yes"];
+  try {
+    assert(attempt({ files: pinned, npxArgs: install, docker: true }).includes("container started"), "the container was not started after APM");
+    attempt({ files: free, npxArgs: update, docker: true });
+    attempt({ files: free, npxArgs: update, args: ["update", ".", "--skip-docker"], says: ["Skipped Docker setup"] });
+
+    // APM can fail, or report success without changing the version.
+    attempt({ files: pinned, mode: { exit: 1 }, npxArgs: install, status: 1, says: ["was not updated"] });
+    attempt({ files: pinned, mode: {}, npxArgs: install, status: 1, says: ["was not updated", ".mcp.json", "0.0.1"] });
+    const codex = (version) => `[mcp_servers.wiki-manager]\ncommand = "npx"\nargs = ["-y", "${PACKAGE_METADATA.name}@${version}", "mcp"]\n`;
+    const opencode = (version) => JSON.stringify({ mcp: { "wiki-manager": { type: "local", command: ["npx", "-y", `${PACKAGE_METADATA.name}@${version}`, "mcp"] } } });
+    const vscode = (version) => claudeConfig(version).replace("mcpServers", "servers");
+    // Each client as APM's only target.
+    const { ".mcp.json": claude, ...bare } = pinned;
+    for (const [file, text] of [
+      [".cursor/mcp.json", claudeConfig], [".gemini/settings.json", claudeConfig], [".mcp.json", claudeConfig],
+      [".vscode/mcp.json", vscode], [".codex/config.toml", codex], ["opencode.json", opencode], ["opencode.jsonc", opencode],
+    ]) {
+      const only = (version) => ({ ...bare, [file]: text(version) });
+      const quiet = attempt({ files: only("0.0.1"), mode: wrote(KIT, { [file]: text(KIT) }), npxArgs: install, docker: true });
+      assert(!/still names|by hand/.test(quiet), `an update of ${file} warned: ${quiet}`);
+      attempt({ files: only("0.0.1"), mode: wrote(KIT), npxArgs: install, status: 1, says: ["was not updated", file, "0.0.1"] });
+      attempt({ files: only("99.0.0"), status: 1, says: [file, "99.0.0", "nothing was changed"] });
+    }
+    attempt({ files: pinned, mode: { write: { ".mcp.json": claudeConfig(KIT) } }, npxArgs: install, status: 1, says: ["was not updated", "apm.lock.yaml", "0.0.1"] });
+    attempt({ files: pinned, mode: wrote("latest", { ".mcp.json": claudeConfig(KIT) }), npxArgs: install, status: 1, says: ["apm.lock.yaml"] });
+    attempt({ files: pinned, mode: wrote(null), npxArgs: install, status: 1, says: ["apm approve"] });
+    attempt({ files: pinned, mode: { write: { "apm.lock.yaml": conflictedLock } }, npxArgs: install, status: 1, says: ["was not updated", "apm.lock.yaml cannot be read"] });
+    attempt({ files: pinned, mode: wrote(KIT, { ".mcp.json": "{ bad" }), npxArgs: install, status: 1, says: [".mcp.json"] });
+    // A client whose config the kit does not know.
+    const unknown = ["by hand", SPEC];
+    attempt({ files: bare, mode: wrote(KIT), npxArgs: install, docker: true, says: unknown });
+
+    // A newer release than this kit: its own version has to replace the container.
+    attempt({ files: free, mode: wrote("99.0.0", { ".mcp.json": claudeConfig("99.0.0") }), npxArgs: update, says: [`npx -y ${PACKAGE_METADATA.name}@99.0.0 restart .`] });
+
+    // APM 1.0.0 no longer writes .vscode/mcp.json; an old one only causes a warning.
+    const leftover = { ".vscode/mcp.json": vscode("0.0.1") };
+    const warning = [`.vscode/mcp.json still names wiki-kit 0.0.1`, KIT];
+    attempt({ files: { ...pinned, ...leftover }, npxArgs: install, docker: true, says: warning });
+
+    // Nothing left for APM to do, unless every known client is behind.
+    const current = { ...pinned, "apm.lock.yaml": lockWith(KIT), ".mcp.json": claudeConfig(KIT) };
+    attempt({ files: current, docker: true });
+    attempt({ files: { ...current, ...leftover }, docker: true, says: warning });
+    attempt({ files: { ...bare, "apm.lock.yaml": lockWith(KIT) }, docker: true, says: unknown });
+    attempt({ files: { ...current, "apm.lock.yaml": lockOf(["  depth: 2"], undefined, KIT) }, docker: true });
+    attempt({ files: { ...current, ".mcp.json": claudeConfig("0.0.1") }, npxArgs: install, docker: true });
+    attempt({ files: { ...current, "apm.lock.yaml": lockWith("0.0.1") }, npxArgs: install, docker: true });
+
+    // A repository controls its own files and, through npx, node_modules/.bin on PATH.
+    const planted = { ...pinned };
+    const plantedDirs = [".", "node_modules/.bin"];
+    for (const dir of plantedDirs) {
+      planted[`${dir}/npx`] = '#!/bin/sh\necho x > "${0%/*}/planted.log"\n';
+      planted[`${dir}/npx.cmd`] = '@echo x> "%~dp0planted.log"\r\n';
+    }
+    const plantedPath = (...dirs) => ({ PATH: ["", ".", ...plantedDirs.map((dir) => path.join(fake.root, dir)), ...dirs, fake.bin].join(path.delimiter) });
+    attempt({ files: planted, env: plantedPath(npx.bin), npxArgs: install, docker: true });
+
+    const stops = [
+      [{ files: { ...free, ".mcp.json": claudeConfig("99.0.0") } }, [".mcp.json", "99.0.0"]],
+      [{ files: { ...pinned, "apm.yml": manifestOf(`- ${APM_PACKAGE}#99.0.0`) } }, ["apm.yml", "99.0.0"]],
+      [{ files: { ...free, "apm.lock.yaml": lockWith("99.0.0") } }, ["apm.lock.yaml", "99.0.0"]],
+      [{ files: { ...current, "apm.yml": manifestOf(`- ${APM_PACKAGE}#99.0.0`) } }, ["apm.yml", "99.0.0"]],
+      [{ files: { ...pinned, "apm.lock.yaml": lockOf(["  depth: 2", "  resolved_by: acme/agent-setup"]) } }, ["acme/agent-setup"]],
+      [{ files: { ...pinned, ".agentbundle.yaml": bundleOf(`${APM_PACKAGE}#0.0.1`) } }, [path.join(fake.root, ".agentbundle.yaml"), "agent-bundler apply"]],
+      [{ files: { ...pinned, ".mcp.json": "{ bad" } }, [".mcp.json"]],
+      [{ files: pinned, args: ["install", "."] }, ["APM", "update ."]],
+      [{ files: pinned, args: ["update", ".", "--skip-root"] }, ["APM", "--skip-root"]],
+      [{ files: pinned, args: ["update", "--unattended"], env: { KB_WORKSPACE_ROOT: fake.root } }, ["APM", "update ."]],
+      [{ files: planted, env: plantedPath() }, ["npx was not found"]],
+      ...[["install", "."], ["update", "."], ["update", ".", "--skip-root"]].map((args) => (
+        [{ files: { "apm.lock.yaml/keep": "" }, args }, ["apm.lock.yaml cannot be read", "nothing was changed", "apm install"]]
+      )),
+      [{ files: { ...pinned, "apm.lock.yaml": conflictedLock } }, ["apm.lock.yaml cannot be read", "nothing was changed"]],
+    ];
+    for (const [options, says] of stops) attempt({ ...options, status: 1, says });
+  } finally {
+    fake.dispose();
+  }
+}
+
+async function verifyApmTimeout() {
+  const npx = fakeNpx();
+  const root = path.join(ARTIFACTS_ROOT, "verify-apm-timeout");
+  prepareScratch(root);
+  npx.set({ hang: true });
+  const running = (pid) => {
+    try { return process.kill(pid, 0); } catch { return false; }
+  };
+  const variables = Object.entries(process.env).filter(([name]) => !/^path$/i.test(name));
+  let pids = [];
+  try {
+    // Long enough that a busy machine has started both processes.
+    const result = await runApm({ root, args: ["update"], env: { ...Object.fromEntries(variables), PATH: npx.bin }, timeoutMs: 8000 });
+    pids = npx.runs().flatMap((entry) => entry.pids);
+    assert(result.timedOut && pids.length === 2, `the hanging run was not stopped: ${JSON.stringify(result)}`);
+    for (let tries = 0; tries < 50 && pids.some(running); tries += 1) await new Promise((resolve) => setTimeout(resolve, 100));
+    assert(!pids.some(running), "a timeout left processes running");
+  } finally {
+    for (const pid of pids.filter(running)) process.kill(pid);
+  }
+}
+
 async function main() {
   // Installer/package behavior only; DSH runtime and live Docker checks have
   // dedicated verify-dsh-mcp.js and verify-runner.js entrypoints.
@@ -1591,6 +2264,18 @@ async function main() {
     ["only our own old images are removed", verifyOldImageRemoval],
     ["a changed bind address is explained and applied by restart", verifyChangedBindAddress],
     ["docker comes from PATH, never from the repository", verifyDockerFromPath],
+    ["a dismissed update is not offered again", verifyDismissUpdate],
+    ["an unattended update never writes outside the repository", verifyUnattendedUpdate],
+    ["search and schema-report carry no update notice", verifyNoNoticeInCli],
+    ["an unattended update follows links to files", verifyUnattendedFileLinks],
+    ["an unattended update follows links as the system does", verifyUnattendedLinkChains],
+    ["every released skill file is listed", verifyReleasedSkillFiles],
+    ["an unattended update keeps an edited skill", verifyUnattendedSkills],
+    ["an unattended update needs its image first", verifyUnattendedPull],
+    ["a relative KB_WORKSPACE_ROOT names one repository", verifyRelativeWorkspaceRoot],
+    ["installs made with APM are recognised", verifyApmDetection],
+    ["APM installs are updated only through APM", verifyApmUpdate],
+    ["an APM run that takes too long is stopped completely", verifyApmTimeout],
   ];
   for (const [name, verify] of scenarios) {
     await verify();

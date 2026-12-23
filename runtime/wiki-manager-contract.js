@@ -8,7 +8,7 @@ const path = require("path");
 // derive from this constant. Schema 9 / tool contract 11 is the current
 // compatibility line, so only the current release is supported; older images
 // classify as incompatible rather than merely outdated.
-const CURRENT_SERVICE_VERSION = "0.8.0";
+const CURRENT_SERVICE_VERSION = "0.9.0";
 const IMAGE_REPOSITORY = "ihorleleka/project-rag-wiki";
 const DEFAULT_IMAGE = `${IMAGE_REPOSITORY}:${CURRENT_SERVICE_VERSION}`;
 
@@ -86,18 +86,18 @@ function deriveResourceNames(repositoryRoot, env = process.env) {
   };
 }
 
-// Finds the docker CLI on PATH. Windows looks for a bare command name in the
+// Finds a program on PATH; `file` is its name on Windows. Windows looks for a bare command name in the
 // working directory first, and npx puts the project's node_modules/.bin on PATH;
 // neither may decide which program runs, because the repository controls both.
-function resolveDockerCommand({ env = process.env, repositoryRoot = process.cwd() } = {}) {
+function resolveCommand(name, { env = process.env, repositoryRoot = process.cwd(), file = `${name}.cmd` } = {}) {
   const windows = process.platform === "win32";
-  const pathName = Object.keys(env).find((name) => (windows ? name.toUpperCase() : name) === "PATH");
+  const pathName = Object.keys(env).find((key) => (windows ? key.toUpperCase() : key) === "PATH");
   const excluded = [repositoryRoot, process.cwd()].map(canonicalRepositoryRoot);
   for (const entry of (env[pathName] || "").split(path.delimiter)) {
     const directory = entry.replace(/^"(.*)"$/, "$1");
     if (!path.isAbsolute(directory) || /[\\/]node_modules[\\/]/i.test(`${directory}/`)) continue;
     if (excluded.includes(canonicalRepositoryRoot(directory))) continue;
-    const candidate = path.join(directory, windows ? "docker.exe" : "docker");
+    const candidate = path.join(directory, windows ? file : name);
     try {
       if (!fs.statSync(candidate).isFile()) continue;
       fs.accessSync(candidate, fs.constants.X_OK);
@@ -106,7 +106,11 @@ function resolveDockerCommand({ env = process.env, repositoryRoot = process.cwd(
       // Not here; try the next PATH entry.
     }
   }
-  throw Object.assign(new Error("docker was not found on PATH"), { code: "ENOENT" });
+  throw Object.assign(new Error(`${name} was not found on PATH`), { code: "ENOENT" });
+}
+
+function resolveDockerCommand(options) {
+  return resolveCommand("docker", { ...options, file: "docker.exe" });
 }
 
 function parseVersion(input) {
@@ -148,5 +152,6 @@ module.exports = {
   classifyCompatibility,
   classifyServiceVersion,
   deriveResourceNames,
+  resolveCommand,
   resolveDockerCommand,
 };

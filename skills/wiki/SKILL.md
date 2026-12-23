@@ -100,6 +100,15 @@ Record only what you checked, and never write `by: human`. A note without a
 `verification` block is not queued when its code changes; find those by search.
 A `conflict` answer changed nothing and says why.
 
+## Kit Updates
+
+When the wiki server announces a newer wiki-kit, finish the user's task, then offer
+it once. Run the announced update command only after a yes, with a time limit of
+at least 10 minutes, and do not commit the result unless asked. `update .` also
+handles installs made with APM or Agent Bundler, so never edit their files by hand
+to change the version. If it stops or warns, change nothing yourself and pass its
+explanation on to the user.
+
 ## Reporting
 
 Mention the wiki in your final report only when it changed the outcome or you

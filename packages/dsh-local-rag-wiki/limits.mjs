@@ -10,4 +10,6 @@ export const limits = {
   pauseMs: 60000,
   // The MCP client retries a lost server for about 95 s and then stops for good.
   remountCooldownMs: 120000,
+  // An update of the repository downloads the kit and a new container image.
+  updateBudgetMs: 600000,
 }

@@ -33,6 +33,8 @@ const TEST_ENV = {
   HF_CACHE_VOLUME,
   // Set to a non-default value so the run proves it reaches the container.
   KB_RESOURCE_PAGE_SIZE: "75",
+  // No runner under test asks npm for a newer version.
+  KB_UPDATE_CHECK: "0",
 };
 
 function fail(message, details = "") {

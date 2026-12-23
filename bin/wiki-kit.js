@@ -76,6 +76,9 @@ const {
   deriveResourceNames,
   resolveDockerCommand,
 } = require(CONTRACT_PATH);
+const { compareVersions, dismissUpdate, repositoryKey } = require(path.join(PACKAGE_ROOT, "runtime", "update-check.js"));
+const { RELEASED_SKILL_FILES, hashSkillFile } = require(path.join(PACKAGE_ROOT, "runtime", "released-skill-files.js"));
+const { APM_PACKAGE, LOCK_FILE, findApmInstall, isLockUnreadable, lockedServer, pinnedVersion, runApm } = require(path.join(PACKAGE_ROOT, "runtime", "apm-install.js"));
 let packageMetadata = null;
 let dockerCommand = null;
 let dockerRepositoryRoot = process.cwd();
@@ -155,12 +158,26 @@ function naming(name, action) {
   }
 }
 
-// Where a write to `file` ends up: links are followed, also one to a missing file.
+// Only the system's own lookup follows a link before the `..` behind it on every
+// Node version; fs.realpathSync works on the text of a link.
+const realPath = (file) => fs.realpathSync.native(file);
+
+// Where a write to `file` ends up: links are followed, also in missing folders and to
+// a missing file. The result has no link and no `..` left, so writing there goes there.
 function writeTarget(file) {
-  if (fs.existsSync(file)) return fs.realpathSync(file);
+  if (fs.existsSync(file)) return realPath(file);
+  if (path.dirname(file) === file) return file;
+  const directory = writeTarget(path.dirname(file));
+  const place = path.join(directory, path.basename(file));
   let link;
-  try { link = fs.readlinkSync(file); } catch { return file; }
-  return writeTarget(path.resolve(fs.realpathSync(path.dirname(file)), link));
+  try { link = fs.readlinkSync(place); } catch { return place; }
+  // One step at a time: a `..` leaves the folder a link led to, not the link's own.
+  const { root } = path.parse(link);
+  const steps = link.slice(root.length).split(process.platform === "win32" ? /[\\/]/ : "/");
+  return steps.reduce((from, step) => {
+    if (step === "..") return path.dirname(from);
+    return step === "" || step === "." ? from : writeTarget(path.join(from, step));
+  }, root ? path.resolve(directory, root) : directory);
 }
 
 function retryBusy(action) {
@@ -192,8 +209,9 @@ function isRunning(pid) {
 // `from` holds the bytes an entry was planned from, or null for a new file. First a
 // temporary file beside each target proves that there is room and that the folder can
 // be used. Then the targets change one after the other. When one refuses, or was
-// edited meanwhile, those before it are put back.
-function applyChanges(changes) {
+// edited meanwhile, those before it are put back. `checkOnly` ends after the first
+// step, which finds almost every reason to stop, and leaves nothing behind.
+function applyChanges(changes, { checkOnly = false } = {}) {
   const inPlace = process.platform === "win32";
   const temporary = [];
   const folders = [];
@@ -218,12 +236,16 @@ function applyChanges(changes) {
     fs.truncateSync(target, content.length);
   });
   const same = (left, right) => left === right || Boolean(left && right && left.equals(right));
+  const discard = (kept = []) => {
+    for (const temp of temporary.filter((file) => !kept.includes(file))) quietly(() => fs.rmSync(temp, { force: true }));
+    for (const folder of folders.sort((a, b) => b.length - a.length)) quietly(() => fs.rmdirSync(folder));
+  };
   try {
     const staged = changes.map((change) => naming(change.name, () => {
       const target = change.remove ? change.file : writeTarget(change.file);
       const stat = fs.existsSync(target) ? fs.statSync(target) : null;
       const readOnly = Boolean(stat) && !(stat.mode & 0o200);
-      const step = { ...change, target, stat, readOnly, place: stat ? fs.realpathSync(target) : target };
+      const step = { ...change, target, stat, readOnly, place: stat ? realPath(target) : target };
       if (stat && !(readOnly && change.replaceReadOnly)) fs.closeSync(fs.openSync(target, "r+"));
       if (change.remove) {
         fs.accessSync(path.dirname(target), fs.constants.W_OK);
@@ -238,6 +260,10 @@ function applyChanges(changes) {
       if (stat && inPlace) return { ...step, temp: stage(target, crypto.randomBytes(step.content.length)) };
       return { ...step, temp: stage(target, step.content, readOnly ? null : stat) };
     }));
+    if (checkOnly) {
+      discard();
+      return;
+    }
     for (const step of staged) {
       const { name, target, stat, temp, place } = step;
       naming(name, () => {
@@ -280,17 +306,18 @@ function applyChanges(changes) {
         if (remove) kept.push(temp);
       }
     }
-    for (const temp of temporary.filter((file) => !kept.includes(file))) quietly(() => fs.rmSync(temp, { force: true }));
-    for (const folder of folders.sort((a, b) => b.length - a.length)) quietly(() => fs.rmdirSync(folder));
+    discard(kept);
     throw new Error(lost.length > 0 ? `${error.message}; already changed: ${lost.join(", ")}` : `${error.message}; nothing was changed`);
   }
   for (const temp of temporary) quietly(() => fs.rmSync(temp, { force: true }));
 }
 
-// A killed install leaves its temporary files behind.
-function removeAbandonedFiles(targetRoot) {
+// A killed install leaves its temporary files behind. With `stayInside`, a folder
+// linked to a place outside the repository is not touched.
+function removeAbandonedFiles(targetRoot, { stayInside = false } = {}) {
   const managed = [...CONFIG_EDITS.map(({ file }) => file), ...SKILL_COPIES.flatMap(({ dir, files }) => files.map((file) => `${dir}/${file}`))];
   for (const dir of new Set([".", ".agents", ".dsh", ...managed.map((file) => path.posix.dirname(file))])) {
+    if (stayInside && !quietly(() => isInside(realPath(targetRoot), realPath(path.join(targetRoot, dir))))) continue;
     for (const name of quietly(() => fs.readdirSync(path.join(targetRoot, dir))) || []) {
       const pid = name.match(/^.+\.wiki-kit-(\d+)-\d+\.tmp$/)?.[1];
       if (pid && !isRunning(Number(pid))) quietly(() => fs.rmSync(path.join(targetRoot, dir, name)));
@@ -774,11 +801,18 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+// The environment of a runner the CLI starts itself. The repository is named in full,
+// because the runner would resolve a relative KB_WORKSPACE_ROOT again, from inside it.
+// Its replies are read here, where a notice for agents would spoil them.
+function runnerEnv(targetRoot) {
+  return { ...process.env, KB_WORKSPACE_ROOT: targetRoot, KB_UPDATE_CHECK: "0" };
+}
+
 function probeMcpRunner(runnerPath, targetRoot) {
   return new Promise((resolve) => {
     const child = require("child_process").spawn(process.execPath, [runnerPath], {
       cwd: targetRoot,
-      env: { ...process.env, KB_ATTACH_ONLY: "1" },
+      env: { ...runnerEnv(targetRoot), KB_ATTACH_ONLY: "1" },
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
     });
@@ -859,6 +893,8 @@ function printUsage() {
   console.log(`Usage:
   wiki-kit install [target] [--skip-root] [--skip-docker]
   wiki-kit update [target] [--skip-root] [--skip-docker]
+  wiki-kit update --unattended       (update KB_WORKSPACE_ROOT, never writing outside it)
+  wiki-kit dismiss-update <target> <version>   (stop offering that version there)
   wiki-kit mcp                       (MCP server on stdio; what agent configs launch)
   wiki-kit status [target]
   wiki-kit doctor [target] [--live]
@@ -875,7 +911,7 @@ install and update add the wiki skill, register the wiki-manager MCP server in
 .mcp.json and .vscode/mcp.json (and refresh existing Codex and opencode entries),
 set MCP_TIMEOUT for Claude Code, and remove files older versions delivered.
 With APM, \`apm install ihorleleka/Local-Rag-Wiki\` delivers the skill and MCP
-entries for every supported client instead.
+entries for every supported client instead; update then runs APM to change them.
 
 schema-report and search use the same wiki-manager service as the MCP tools, so
 they work when an agent session has no wiki_* tools. They wait for the index, and
@@ -920,6 +956,8 @@ function parseArgs(argv) {
     } else if (arg === "--agents-dir") {
       // Accepted and ignored: nothing is installed into an agents directory anymore.
       if (!args.shift()) throw new Error("--agents-dir requires a value");
+    } else if (arg === "--unattended") {
+      options.unattended = true;
     } else if (arg === "--live") {
       options.live = true;
     } else if (arg === "--skip-root") {
@@ -955,7 +993,19 @@ function parseArgs(argv) {
     }
   }
 
-  if (options.command === "search") {
+  if (options.unattended && options.command !== "help") {
+    if (options.command !== "update") throw new Error("--unattended is only for update");
+    // npx is a .cmd file on Windows, where a path on its command line could be misread.
+    const root = process.env.KB_WORKSPACE_ROOT;
+    if (positionals.length > 0 || !root) throw new Error("--unattended takes its target from KB_WORKSPACE_ROOT");
+    options.target = root;
+  } else if (options.command === "dismiss-update") {
+    const [target, version] = positionals;
+    if (positionals.length !== 2 || compareVersions(version, version) !== 0) {
+      throw new Error("dismiss-update takes a target and a version: wiki-kit dismiss-update . <version>");
+    }
+    Object.assign(options, { target, version });
+  } else if (options.command === "search") {
     // Both are required so `search .` is never mistaken for the query ".".
     if (positionals.length !== 2) throw new Error('search takes a target and a query: wiki-kit search . "<query>"');
     [options.target, options.query] = positionals;
@@ -1111,22 +1161,39 @@ function isInside(root, file) {
   return !path.isAbsolute(relative) && relative.split(path.sep)[0] !== "..";
 }
 
-// The real place of a file that may not exist yet.
-function realPlace(file) {
-  const target = writeTarget(file);
-  if (fs.existsSync(target) || path.dirname(target) === target) return target;
-  return path.join(realPlace(path.dirname(target)), path.basename(target));
+// For an update nobody asked for: a link in the repository must not steer it elsewhere.
+function assertStaysInside(targetRoot, changes) {
+  const realRoot = realPath(targetRoot);
+  for (const { name, file, remove } of changes) {
+    naming(name, () => {
+      // Removing changes the folder the file is in, wherever its own link leads.
+      for (const place of [writeTarget(file), ...(remove ? [writeTarget(path.dirname(file))] : [])]) {
+        if (!isInside(realRoot, place)) throw new Error(`the link to ${place} is outside the repository, where --unattended does not write`);
+      }
+    });
+  }
+}
+
+// For an update nobody asked for: a skill file that somebody edited has to stay.
+function assertReleasedSkills(changes) {
+  const { name: kit, version } = readPackageMetadata();
+  for (const { name, from } of changes) {
+    const file = name.match(/\/skills\/wiki\/(.+)$/)?.[1];
+    if (file && from && !RELEASED_SKILL_FILES[file].includes(hashSkillFile(from))) {
+      throw new Error(`${name} differs from every released version, and --unattended does not replace an edited file; nothing was changed. To replace it, run npx -y ${kit}@${version} update .`);
+    }
+  }
 }
 
 // The skill files that differ from the packaged ones. A user's own skill in the same
 // place, and a folder shared through a link, stop the install instead.
 function planSkills(targetRoot) {
-  const realRoot = fs.realpathSync(targetRoot);
+  const realRoot = realPath(targetRoot);
   return SKILL_COPIES.flatMap(({ dir, files }) => files.map((relativePath) => {
     const name = `${dir}/${relativePath}`;
     const file = path.join(targetRoot, dir, relativePath);
     return naming(name, () => {
-      const place = realPlace(file);
+      const place = writeTarget(file);
       if (!isInside(realRoot, place)) {
         throw new Error(`the link to ${place} is outside the repository, where wiki-kit does not write; remove the link, then run this again`);
       }
@@ -1154,12 +1221,12 @@ function findLegacyPayload(targetRoot) {
   const found = [];
   const kept = [];
   const bytes = {};
-  const realRoot = fs.realpathSync(targetRoot);
+  const realRoot = realPath(targetRoot);
   const add = (relativePath, isOurs) => {
     bytes[relativePath] = quietly(() => fs.readFileSync(path.join(targetRoot, relativePath)));
     if (bytes[relativePath] === null) return;
     const text = bytes[relativePath].toString("utf8");
-    const inside = isInside(realRoot, fs.realpathSync(path.join(targetRoot, relativePath)));
+    const inside = isInside(realRoot, realPath(path.join(targetRoot, relativePath)));
     (inside && isOurs(text) ? found : kept).push(relativePath);
   };
   const shipped = (name) => (text) => isShipped(name, text);
@@ -1222,14 +1289,29 @@ function readLegacyImage(targetRoot) {
 
 function runInstall(options) {
   const targetRoot = resolveTarget(options);
+  if (isLockUnreadable(targetRoot)) {
+    throw new Error(`${LOCK_FILE} cannot be read, so it is not known whether APM installed the wiki here; nothing was changed. Repair that file, for example by finishing the merge, or remove it and run \`apm install\`; then run this again`);
+  }
+  const apm = findApmInstall(targetRoot);
+  if (apm) return updateThroughApm(targetRoot, apm, options);
   const previousImage = readLegacyImage(targetRoot);
   const verb = options.command === "install" ? "Installed" : "Updated";
   const skills = `${verb} wiki skill in ${SKILL_COPIES.map(({ dir }) => dir).join(", ")}`;
   // Everything is read and checked first: a problem stops the install before any change.
   const changes = planSkills(targetRoot);
-  removeAbandonedFiles(targetRoot);
-  if (options.skipRoot) {
+  let pulled = false;
+  const apply = () => {
+    if (options.unattended) {
+      assertStaysInside(targetRoot, changes);
+      assertReleasedSkills(changes);
+      applyChanges(changes, { checkOnly: true });
+      pulled = pullBeforeChanges(options);
+    }
+    removeAbandonedFiles(targetRoot, { stayInside: options.unattended });
     applyChanges(changes);
+  };
+  if (options.skipRoot) {
+    apply();
     console.log(skills);
     console.log("Skipped MCP configuration (--skip-root).");
   } else {
@@ -1237,9 +1319,10 @@ function runInstall(options) {
     const attributes = planRetiredText(targetRoot, ".gitattributes", (text) => cutManagedBlocks(text, GITATTRIBUTES_BEGIN, GITATTRIBUTES_END));
     const { found, kept, bytes } = findLegacyPayload(targetRoot);
     changes.push(...planConfigEdits(targetRoot), ...retired);
+    if (options.unattended) assertOnlyOlderEntries(targetRoot);
     if (attributes) changes.push(attributes);
     changes.push(...found.map((name) => ({ name, file: path.join(targetRoot, name), from: bytes[name], remove: true, replaceReadOnly: true })));
-    applyChanges(changes);
+    apply();
     removeEmptiedFolders(targetRoot, found);
     console.log(skills);
     const configured = CONFIG_EDITS.filter(({ file, optional }) => !optional || validateMcpConfig(targetRoot, file).state === "current");
@@ -1254,7 +1337,106 @@ function runInstall(options) {
     if (kept.length > 0) console.log(`Kept, not recognised as wiki-kit files: ${kept.join(", ")}`);
     printSetupNotes(targetRoot);
   }
-  provisionContainer(targetRoot, previousImage, options);
+  provisionContainer(targetRoot, previousImage, { ...options, pulled });
+}
+
+// Update replaces whatever a wiki-manager entry holds. When nobody asked for it, a
+// newer version or somebody's own way to start the wiki has to stay.
+function assertOnlyOlderEntries(targetRoot) {
+  const { version: own } = readPackageMetadata();
+  for (const { file, version } of configuredVersions(targetRoot, MCP_CONFIG_FILES)) {
+    const reason = !version ? "names no exact version of wiki-kit"
+      : compareVersions(version, own) === 1 ? `names wiki-kit ${version}, which is newer than this one (${own})` : null;
+    if (reason) throw new Error(`the wiki-manager entry in ${file} ${reason}, and --unattended does not replace it; nothing was changed`);
+  }
+}
+
+// The client configs that have a wiki-manager entry, with the exact kit version each
+// names, or null when it names none.
+function configuredVersions(targetRoot, files = [...MCP_CONFIG_FILES, ...APM_ONLY_MCP_CONFIGS]) {
+  return files.flatMap((file) => {
+    const { state, detail, version } = validateMcpConfig(targetRoot, file);
+    if (state === "invalid") throw new Error(`${file}: ${detail}`);
+    return state === "missing" || state === "absent" ? [] : [{ file, version }];
+  });
+}
+
+// The last step in an APM repository that is up to date: names the client configs that
+// need a hand, then replaces the container.
+function finishApmUpdate(targetRoot, configs, version, options) {
+  const { name, version: ownVersion } = readPackageMetadata();
+  for (const config of configs.filter((entry) => compareVersions(entry.version, version) === -1)) {
+    console.warn(`wiki-kit: ${config.file} still names wiki-kit ${config.version}, and APM did not change it. If you use that client, change the version there to ${version}; otherwise remove its wiki-manager entry.`);
+  }
+  if (configs.length === 0) {
+    console.log(`No client config that wiki-kit knows has a wiki-manager entry. Check by hand that your client's config names ${name}@${version}.`);
+  }
+  if (version !== ownVersion) {
+    console.log(`That is newer than this wiki-kit (${ownVersion}). To replace the container, run npx -y ${name}@${version} restart .`);
+    return;
+  }
+  provisionContainer(targetRoot, null, options);
+}
+
+// APM fails on files that something else changed, so in its repositories the kit writes
+// nothing itself. APM can also report success without a new version: its lock shows what
+// it set up, for clients the kit does not know too, and the configs confirm it.
+async function updateThroughApm(targetRoot, { pinned, via, bundleFile }, options) {
+  const { name, version } = readPackageMetadata();
+  const command = (kitVersion) => `npx -y ${name}@${kitVersion} update .`;
+  if (options.command === "install") {
+    throw new Error(`APM installed the wiki here (see apm.lock.yaml); nothing was changed. To update it, run ${command(version)}`);
+  }
+  if (options.unattended) {
+    throw new Error(`APM installed the wiki here (see apm.lock.yaml), and --unattended does not run APM; nothing was changed. To update it, run ${command(version)}`);
+  }
+  if (options.skipRoot) {
+    throw new Error("APM installed the wiki here (see apm.lock.yaml) and updates the skill and the MCP entries together; nothing was changed. Run this again without --skip-root");
+  }
+
+  const isBehind = (entry) => compareVersions(entry.version, version) === -1;
+  const allBehind = (configs) => configs.length > 0 && configs.every(isBehind);
+  const before = configuredVersions(targetRoot);
+  const locked = lockedServer(targetRoot)?.version;
+  const newer = [{ file: "apm.yml", version: pinnedVersion(targetRoot) }, { file: LOCK_FILE, version: locked }, ...before].find((entry) => compareVersions(entry.version, version) === 1);
+  if (newer) {
+    throw new Error(`${newer.file} names wiki-kit ${newer.version}, which is newer than this one (${version}); nothing was changed. Use ${command(newer.version)}`);
+  }
+  if (locked === version && !allBehind(before)) {
+    console.log(`APM already installed wiki-kit ${version} here; it has nothing to update.`);
+    finishApmUpdate(targetRoot, before, version, options);
+    return;
+  }
+  if (via) {
+    throw new Error(`the APM package ${via} brings the wiki into this repository and decides its version; nothing was changed. Update that package to one that uses wiki-kit ${version}`);
+  }
+  if (bundleFile) {
+    throw new Error(`${bundleFile} sets the version of the wiki; nothing was changed. Change it there to ${APM_PACKAGE}#${version}, then run \`agent-bundler apply\` in that folder`);
+  }
+
+  console.log(`APM installed the wiki here; updating it to ${version} through APM.`);
+  const { code, timedOut } = await runApm({
+    root: targetRoot,
+    args: pinned ? ["install", `${APM_PACKAGE}#${version}`] : ["update", APM_PACKAGE, "--yes"],
+  });
+  const failed = (reason) => new Error(`the wiki was not updated: ${reason}. APM may have changed files; check them with git status`);
+  if (timedOut) throw failed("APM took longer than 10 minutes and was stopped");
+  if (code !== 0) throw failed(code === null ? "APM was interrupted" : `APM ended with exit code ${code}`);
+
+  if (isLockUnreadable(targetRoot)) throw failed(`${LOCK_FILE} cannot be read`);
+  const server = lockedServer(targetRoot);
+  if (!server) {
+    throw failed("APM did not set up the wiki-manager server. Run `apm approve`, then `apm install`, then this again");
+  }
+  if (!server.version) throw failed(`${LOCK_FILE} names no exact version of wiki-kit`);
+  const after = naming("after the update through APM", () => configuredVersions(targetRoot));
+  const old = [{ file: LOCK_FILE, version: server.version }].filter(isBehind);
+  if (allBehind(after)) old.push(...after);
+  if (old.length > 0) {
+    throw failed(`APM reported success, but ${old.map((entry) => `${entry.file} still names ${entry.version}`).join(", ")}`);
+  }
+  console.log(`Updated the wiki to ${server.version} through APM.`);
+  finishApmUpdate(targetRoot, after, server.version, options);
 }
 
 function resolveTarget(options) {
@@ -1271,6 +1453,14 @@ function resolveTarget(options) {
     }
   }
   return targetRoot;
+}
+
+function runDismissUpdate(options) {
+  const targetRoot = resolveTarget(options);
+  if (!dismissUpdate({ key: repositoryKey(targetRoot), version: options.version })) {
+    throw new Error("could not save the answer; check that the state folder (~/.wiki-kit, or KB_STATE_DIR) can be written");
+  }
+  console.log(`Wiki kit ${options.version} will not be offered again for ${targetRoot}`);
 }
 
 function getInstallState(options) {
@@ -1301,6 +1491,8 @@ function runMcpServer() {
 // MCP configs that may hold a wiki-manager entry. The first two are written by
 // install; the rest are refreshed or validated only when they already exist.
 const MCP_CONFIG_FILES = [".mcp.json", ".vscode/mcp.json", "opencode.jsonc", "opencode.json", ".codex/config.toml"];
+// Clients that only APM sets up; looked at only where APM installed the wiki.
+const APM_ONLY_MCP_CONFIGS = [".cursor/mcp.json", ".gemini/settings.json"];
 const REQUIRED_MCP_CONFIGS = [".mcp.json", ".vscode/mcp.json"];
 const MISSING_ENTRY = "wiki-manager entry is missing";
 
@@ -1331,8 +1523,8 @@ function validateMcpConfig(targetRoot, configFile) {
       const config = readJsonConfig(configPath);
       let servers;
       if (configFile === ".vscode/mcp.json") servers = config.servers;
-      else if (configFile === ".mcp.json") servers = config.mcpServers;
-      else servers = opencodeServersPath(config).reduce((node, key) => node?.[key], config);
+      else if (configFile.startsWith("opencode")) servers = opencodeServersPath(config).reduce((node, key) => node?.[key], config);
+      else servers = config.mcpServers;
       if (servers !== undefined && !isPlainObject(servers)) {
         return { state: "invalid", detail: "the server collection is not an object", additions: 0 };
       }
@@ -1347,10 +1539,13 @@ function validateMcpConfig(targetRoot, configFile) {
     const command = opencode ? entry.command?.[0] : entry.command;
     const args = opencode ? entry.command?.slice(1) : entry.args;
     const launch = validateLaunch(command, args);
+    const prefix = `${readPackageMetadata().name}@`;
+    const pin = Array.isArray(args) ? args.find((arg) => typeof arg === "string" && arg.startsWith(prefix))?.slice(prefix.length) : null;
+    const version = compareVersions(pin, pin) === 0 ? pin : null;
     if (launch.state === "current" && configFile === ".vscode/mcp.json" && !entry.cwd) {
-      return { state: "changed", detail: "VS Code wiki-manager entry must set cwd to ${workspaceFolder}", additions };
+      return { state: "changed", detail: "VS Code wiki-manager entry must set cwd to ${workspaceFolder}", additions, version };
     }
-    return { ...launch, additions };
+    return { ...launch, additions, version };
   } catch (error) {
     return { state: "invalid", detail: `unreadable or invalid: ${error.message}`, additions: 0 };
   }
@@ -1543,7 +1738,7 @@ function runRunnerCommand(targetRoot, command, { restartPolicy = "" } = {}) {
   const result = spawnSync(process.execPath, [runnerPath], {
     cwd: targetRoot,
     env: {
-      ...process.env,
+      ...runnerEnv(targetRoot),
       KB_LIFECYCLE_COMMAND: command,
       ...(restartPolicy && !process.env.KB_RESTART_POLICY ? { KB_RESTART_POLICY: restartPolicy } : {}),
     },
@@ -1595,6 +1790,35 @@ function isOwnImage(image) {
   return typeof image === "string" && image.startsWith(repository) && /^\w[\w.-]*$/.test(image.slice(repository.length));
 }
 
+function isDockerReachable() {
+  const daemon = docker(["info", "--format", "{{.ServerVersion}}"]);
+  return !daemon.error && daemon.status === 0;
+}
+
+// A cached local image is enough to continue when the registry is unreachable.
+function pullOrUseCached() {
+  const target = process.env.KB_IMAGE || DEFAULT_IMAGE;
+  try {
+    runPull();
+  } catch (pullError) {
+    const cached = docker(["image", "inspect", target]);
+    if (cached.status !== 0) throw pullError;
+    console.warn(`${pullError.message}; continuing with the locally cached ${target}.`);
+  }
+}
+
+// Nobody watches an unattended update, so it must not leave files that name a version
+// whose image cannot be had. Returns whether the image is there now.
+function pullBeforeChanges(options) {
+  if (options.skipDocker || !isDockerReachable()) return false;
+  try {
+    pullOrUseCached();
+  } catch (error) {
+    throw new Error(`${error.message}, and there is no local copy of that image; nothing was changed`);
+  }
+  return true;
+}
+
 // After files are installed, make the service match them: pull the target image,
 // replace a container still running an older image, drop the old image tag, and
 // start the repository container so the one-time model download happens here
@@ -1609,8 +1833,7 @@ function provisionContainer(targetRoot, previousImage, options) {
   const target = process.env.KB_IMAGE || DEFAULT_IMAGE;
   const containerName = deriveResourceNames(targetRoot, process.env).containerName;
   try {
-    const daemon = docker(["info", "--format", "{{.ServerVersion}}"]);
-    if (daemon.error || daemon.status !== 0) {
+    if (!isDockerReachable()) {
       console.warn(`Docker is not reachable; ${recovery}.`);
       return;
     }
@@ -1618,14 +1841,7 @@ function provisionContainer(targetRoot, previousImage, options) {
     const running = inspectContainerImage(containerName);
     const restartPolicy = currentRestartPolicy(containerName);
     // Pull first so a failed download leaves a working container untouched.
-    // A cached local image is enough to continue when the registry is unreachable.
-    try {
-      runPull();
-    } catch (pullError) {
-      const cached = docker(["image", "inspect", target]);
-      if (cached.status !== 0) throw pullError;
-      console.warn(`${pullError.message}; continuing with the locally cached ${target}.`);
-    }
+    if (!options.pulled) pullOrUseCached();
     if (running.running && running.imageReference !== target) {
       console.log(`Stopping ${containerName}: it runs ${running.imageReference}, expected ${target}.`);
       runRunnerCommand(targetRoot, "stop");
@@ -1670,7 +1886,7 @@ function callRunnerTools(targetRoot, calls, service, { timeoutMs = 240000 } = {}
   return new Promise((resolve, reject) => {
     const child = require("child_process").spawn(process.execPath, [runnerPath], {
       cwd: targetRoot,
-      env: { ...process.env, ...service.env, KB_LAZY_INIT: "0" },
+      env: { ...runnerEnv(targetRoot), ...service.env, KB_LAZY_INIT: "0" },
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
     });
@@ -1999,6 +2215,10 @@ function run(options) {
     runMcpServer();
     return;
   }
+  if (options.command === "dismiss-update") {
+    runDismissUpdate(options);
+    return;
+  }
   if (options.command === "schema-report") return runSchemaReport(options);
   if (options.command === "search") return runSearch(options);
   if (options.command === "status") {
@@ -2019,7 +2239,7 @@ function run(options) {
   if (options.command !== "install" && options.command !== "update") {
     throw new Error(`Unknown command: ${options.command}`);
   }
-  runInstall(options);
+  return runInstall(options);
 }
 
 Promise.resolve()

@@ -15,6 +15,20 @@ jobs:
       - run: npm ci
       - run: npm run verify
 
+  # The lowest supported version. Some path tests run only on Linux and macOS.
+  wiki-kit-node-18:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 18
+      - run: npm ci --ignore-scripts
+      - run: node scripts/verify-update-check.js
+      - run: node scripts/verify.js
+      - run: node scripts/verify-http-bridge.js
+
   kb-service-unit:
     runs-on: ubuntu-latest
     timeout-minutes: 10
