@@ -68,8 +68,8 @@ jobs:
 
       # load: true keeps the image in the local daemon: the verification steps
       # below run it, and the push step tags and pushes that exact image.
-      # The GitHub Actions cache reuses the dependency and embedding-model
-      # layers until pyproject.toml or the Dockerfile changes.
+      # The dependency and embedding-model layers come from the cache that Verify
+      # fills on main, until pyproject.toml, the Dockerfile or the base image changes.
       - name: Build the release candidate
         uses: docker/build-push-action@v7
         with:
@@ -78,7 +78,6 @@ jobs:
           push: false
           tags: ${{ env.CANDIDATE_IMAGE }}
           cache-from: type=gha,scope=kb-service
-          cache-to: type=gha,scope=kb-service,mode=max
           build-args: |
             VERSION=${{ steps.version.outputs.version }}
             VCS_REF=${{ github.sha }}
@@ -104,9 +103,10 @@ jobs:
           test "$(docker run --rm -v "${{ github.workspace }}:/repository:ro" "${CANDIDATE_IMAGE}" git -C /repository rev-parse HEAD)" = "$(git rev-parse HEAD)"
 
       # Real model and index, against the thresholds in retrieval-evaluation.json.
+      # Without a network, so that a model missing from the image is noticed.
       - name: Check search quality
         run: |
-          docker run --rm "${CANDIDATE_IMAGE}" python -m kb_service.evaluation \
+          docker run --rm --network none "${CANDIDATE_IMAGE}" python -m kb_service.evaluation \
             --wiki-root /app/.knowledge-service/tests/fixtures/retrieval-wiki \
             --dataset /app/.knowledge-service/tests/retrieval-evaluation.json
 

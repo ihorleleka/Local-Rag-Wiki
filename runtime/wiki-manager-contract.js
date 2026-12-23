@@ -8,7 +8,7 @@ const path = require("path");
 // derive from this constant. Schema 9 / tool contract 11 is the current
 // compatibility line, so only the current release is supported; older images
 // classify as incompatible rather than merely outdated.
-const CURRENT_SERVICE_VERSION = "0.9.0";
+const CURRENT_SERVICE_VERSION = "0.10.0";
 const IMAGE_REPOSITORY = "ihorleleka/project-rag-wiki";
 const DEFAULT_IMAGE = `${IMAGE_REPOSITORY}:${CURRENT_SERVICE_VERSION}`;
 

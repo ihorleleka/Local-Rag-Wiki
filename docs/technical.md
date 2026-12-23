@@ -80,7 +80,7 @@ repository root:
 version newer than the kit that runs, so a late yes to an old offer cannot undo a later
 update. To go back on purpose:
 
-- to a version after 0.9.0: `npx -y @ihorleleka/wiki-kit@<version> update . --allow-downgrade`;
+- to 0.10.0 or newer: `npx -y @ihorleleka/wiki-kit@<version> update . --allow-downgrade`;
 - to 0.9.0 or older: the same command without the option. Those versions do not know it, and
   lower a repository without asking;
 - with APM: set the older version where it is decided, in `apm.yml` (then `apm install`), in
@@ -463,9 +463,10 @@ docker run --rm --cpus 2 local-rag-wiki:dev python -m kb_service.evaluation --wi
 
 The `Verify` workflow runs `npm test`, `npm run verify:runner`, the Python unit suite
 (3.11 and 3.14) and the search quality gate, with an image built from the checkout, and
-the tests without DSH also on Node 18. It runs on pushes to `main`, on pull requests and
-when started by hand; a newer run for the same branch or pull request cancels the older
-one.
+the tests without DSH also on Node 22, the oldest supported version. It runs on pushes to
+`main`, on pull requests and when started by hand; a newer run for the same branch or pull
+request cancels the older one. On `main` it also saves the image's build cache for the
+next release, so push a release tag only after `Verify` has passed there.
 
 Pushing an `X.Y.Z` or `vX.Y.Z` tag starts one release run,
 [npm-publish.yml](../.github/workflows/npm-publish.yml):

@@ -28,14 +28,14 @@ jobs:
       - run: npm run verify
 
   # The lowest supported version. Some path tests run only on Linux and macOS.
-  wiki-kit-node-18:
+  wiki-kit-node-22:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
         with:
-          node-version: 18
+          node-version: 22
       - run: npm ci --ignore-scripts
       - run: node scripts/verify-update-check.js
       - run: node scripts/verify.js
@@ -62,18 +62,34 @@ jobs:
         with:
           node-version: 24
       - run: npm ci
-      # Built, not pulled: the image of a version that is not released yet does
-      # not exist, and the runner must be tested with the service beside it.
-      - name: Build the pinned MCP image from this checkout
+      - name: Resolve the pinned image
         shell: bash
         run: |
           image=$(node -p "require('./runtime/wiki-manager-contract.js').DEFAULT_IMAGE")
-          docker build --build-arg "VERSION=${image##*:}" -t "$image" kb-service
           echo "KB_TEST_IMAGE=$image" >> "$GITHUB_ENV"
+          echo "KB_TEST_VERSION=${image##*:}" >> "$GITHUB_ENV"
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+      # Built, not pulled: the image of a version that is not released yet does
+      # not exist, and the runner must be tested with the service beside it.
+      - name: Build the pinned MCP image from this checkout
+        uses: docker/build-push-action@v7
+        with:
+          context: ./kb-service
+          load: true
+          push: false
+          tags: ${{ env.KB_TEST_IMAGE }}
+          build-args: VERSION=${{ env.KB_TEST_VERSION }}
+          cache-from: type=gha,scope=kb-service
+          # Releases run on a tag, and a tag can read only its own cache and that of
+          # main. With this one they reuse the large layers, so an update downloads
+          # little more than the service itself.
+          cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,scope=kb-service,mode=max' || '' }}
       # Real model and index, against the thresholds in retrieval-evaluation.json.
+      # Without a network, so that a model missing from the image is noticed.
       - name: Check search quality
         run: |
-          docker run --rm "$KB_TEST_IMAGE" python -m kb_service.evaluation \
+          docker run --rm --network none "$KB_TEST_IMAGE" python -m kb_service.evaluation \
             --wiki-root /app/.knowledge-service/tests/fixtures/retrieval-wiki \
             --dataset /app/.knowledge-service/tests/retrieval-evaluation.json
       - name: Exercise Docker and MCP runner

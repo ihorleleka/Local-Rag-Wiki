@@ -9,7 +9,7 @@ Works with Claude Code, VS Code, Codex, OpenCode, and DeepSeek Harness.
 
 ## Requirements
 
-- Node.js 18 or newer (for `npx`)
+- Node.js 22 or newer (for `npx`)
 - Docker Desktop or another Docker engine
 
 ## Install
@@ -99,7 +99,7 @@ the release:
   them and open a new session.
 - **No:** you are not asked about that version again in this copy of the repository.
 
-From the version after 0.9.0 on, `update .` refuses to move a repository to an older
+From 0.10.0 on, `update .` refuses to move a repository to an older
 version. To go back on purpose, see [the details](./docs/technical.md#going-back-to-an-older-version).
 
 DeepSeek Harness updates repositories [by itself](#deepseek-harness). To turn all of

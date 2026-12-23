@@ -7,10 +7,13 @@ COPY pyproject.toml /app/pyproject.toml
 RUN python -m venv /opt/venv
 ENV PATH="/opt/venv/bin:$PATH"
 
+# chromadb needs kubernetes only for its server clusters, and hf-xet only speeds up
+# downloads from Hugging Face. Together they are a quarter of the packages' size.
 RUN --mount=type=cache,target=/root/.cache/pip \
     pip install --upgrade pip \
     && python -c "import tomllib, pathlib; p=pathlib.Path('/app/pyproject.toml'); data=tomllib.loads(p.read_text()); project=data.get('project', {}); dynamic=set(project.get('dynamic', [])); assert 'dependencies' not in dynamic, 'dynamic dependencies are not supported by this Docker build'; deps=list(project.get('dependencies', [])); optional=project.get('optional-dependencies', {}); [deps.extend(group) for group in optional.values()]; unique=list(dict.fromkeys(deps)); pathlib.Path('/tmp/requirements.txt').write_text('\n'.join(unique))" \
-    && pip install --prefer-binary -r /tmp/requirements.txt
+    && pip install --prefer-binary -r /tmp/requirements.txt \
+    && pip uninstall -y kubernetes hf-xet
 
 FROM python:3.14-slim
 
@@ -28,8 +31,10 @@ COPY --from=deps /opt/venv /opt/venv
 # cached would otherwise leave the MCP endpoint unreachable while ~80 MB
 # downloads. The named cache volume mounted at this path is seeded from these
 # files when it is first created. Keep this above the per-build ARG/LABEL
-# lines so the layer stays cacheable until the dependencies change.
-RUN python -c "from chromadb.utils import embedding_functions as e; e.ONNXMiniLM_L6_V2()._download_model_if_not_exists()"
+# lines so the layer stays cacheable until the dependencies change. Only the
+# unpacked files are used, so the downloaded archive goes.
+RUN python -c "from chromadb.utils import embedding_functions as e; e.ONNXMiniLM_L6_V2()._download_model_if_not_exists()" \
+    && rm /root/.cache/chroma/onnx_models/all-MiniLM-L6-v2/onnx.tar.gz
 
 # The service runs as root while the mounted repository belongs to the host
 # user; without this, git refuses it ("dubious ownership") and commit checks
