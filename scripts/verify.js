@@ -2,6 +2,7 @@
 
 const { spawn, spawnSync } = require("child_process");
 const fs = require("fs");
+const http = require("http");
 const path = require("path");
 const YAML = require("yaml");
 
@@ -1241,9 +1242,19 @@ else if (args[0] === "run") {
   }
   pause(Number(process.env.FAKE_DELAY) || 0);
   const [hostIp, port] = option("-p").split(":");
-  const service = spawn(process.execPath, [path.join(__dirname, "service.js"), port, hostIp], { detached: true, stdio: "ignore", windowsHide: true });
+  const report = file("port-" + process.pid + "-" + Date.now() + ".log");
+  const service = spawn(process.execPath, [path.join(__dirname, "service.js"), port, hostIp, report], { detached: true, stdio: "ignore", windowsHide: true });
   service.unref();
   fs.writeFileSync(file(name), JSON.stringify({ pid: service.pid, hostIp, port, volume, policy: option("--restart") || "no", image: args[args.length - 1], env: values("-e"), mounts: values("-v").map((spec) => spec.match(/^(.+?):(\\/[^:]*)/).slice(1)) }));
+  // Like Docker, start only what got its port. Two repositories can be given the same
+  // one, above all where Windows reserves whole blocks of ports.
+  const outcome = () => { try { return fs.readFileSync(report, "utf8"); } catch { return ""; } };
+  const deadline = Date.now() + 20000;
+  while (!outcome() && load(name)?.pid === service.pid && Date.now() < deadline) pause(10);
+  if (outcome() !== "listening") {
+    if (load(name)?.pid === service.pid) fs.rmSync(file(name));
+    fail(outcome() === "EADDRINUSE" ? "Bind for " + hostIp + ":" + port + " failed: port is already allocated" : "the service did not start: " + (outcome() || "removed, or no answer"));
+  }
   console.log(name);
 } else if (args[0] === "inspect") {
   const container = load(args[1]);
@@ -1268,7 +1279,9 @@ else if (args[0] === "run") {
 }
 `,
   "service.js": `
+const fs = require("fs");
 const http = require("http");
+const report = (outcome) => fs.writeFileSync(process.argv[4], outcome);
 const started = Date.now();
 const mode = process.env.FAKE_INDEX || "slow";
 const stamp = "2026-01-01T00:00:00+00:00";
@@ -1301,7 +1314,10 @@ http.createServer((request, response) => {
     const result = process.env.FAKE_TEXT ? { content: [{ type: "text", text: JSON.stringify(payload) }] } : { structuredContent: payload, content: [] };
     send(200, { jsonrpc: "2.0", id: message.id, result });
   });
-}).listen(Number(process.argv[2]), process.argv[3]);
+}).on("error", (error) => {
+  report(error.code);
+  process.exit(1);
+}).listen(Number(process.argv[2]), process.argv[3], () => report("listening"));
 setTimeout(() => process.exit(0), 60000);
 `,
 };
@@ -1363,6 +1379,25 @@ function fakeDocker(name, extraEnv = {}) {
     },
     dispose: () => { for (const container of containers()) run(process.execPath, [path.join(dir, "docker.js"), "rm", "-f", container], { env }); },
   };
+}
+
+async function verifyFakePortConflict() {
+  // Reporting success for a service that never got its port would send its client to
+  // whichever service holds that port, and leave it alone once that one is removed.
+  const fake = fakeDocker("port");
+  const holder = http.createServer((request, response) => response.end("{}"));
+  await new Promise((resolve) => holder.listen(0, "127.0.0.1", resolve));
+  try {
+    const published = `127.0.0.1:${holder.address().port}:1111`;
+    const args = ["run", "--name", "fake-port", "-p", published, "-v", "fake-port-data:/workspace/.kb", "fake/image:1"];
+    const script = path.join(ARTIFACTS_ROOT, "fake-docker-service", "docker.js");
+    const started = spawnSync(process.execPath, [script, ...args], { encoding: "utf8", windowsHide: true, env: fake.env, timeout: 30000 });
+    assert(started.status === 1 && started.stderr.includes("port is already allocated"), `a taken port was not refused: ${started.status} ${started.stdout}${started.stderr}`);
+    assert(fake.containers().length === 0, "a container without its port was left behind");
+  } finally {
+    holder.close();
+    fake.dispose();
+  }
 }
 
 async function verifyIndexWait() {
@@ -2258,6 +2293,7 @@ async function main() {
     ["a failed write leaves the repository as it was", verifyFailedWritesLeaveNothing],
     ["retired blocks are cut byte for byte", verifyExactBlockRemoval],
     ["doctor and install explain missing client entries", verifyDoctorAndNotes],
+    ["the stand-in for Docker refuses a taken port", verifyFakePortConflict],
     ["search and schema-report wait for the index", verifyIndexWait],
     ["temporary containers never disturb the managed one", verifyTemporaryContainer],
     ["restart and update keep the restart policy", verifyRestartPolicyKept],
